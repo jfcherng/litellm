@@ -17,8 +17,11 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     redact_nested_match_and_regex_keys,
@@ -155,6 +158,27 @@ def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "User
         api_key=stamped_str("user_api_key_hash"),
         request_route=stamped_str("user_api_key_request_route"),
     )
+
+
+def _request_team_id(request_data: Mapping[str, object]) -> str | None:
+    """Team id of the key that made the request, from the first metadata bucket that carries one."""
+    params: Final = request_data.get("litellm_params")
+    holders: Final = (request_data, params) if isinstance(params, dict) else (request_data,)
+    for holder in holders:
+        for bucket_name in ("metadata", "litellm_metadata"):
+            bucket = holder.get(bucket_name)
+            if isinstance(bucket, dict) and "user_api_key_team_id" in bucket:
+                team_id = bucket["user_api_key_team_id"]
+                return team_id if isinstance(team_id, str) and team_id else None
+    return None
+
+
+# interface-ok: call sites that hand a client body to guardrails use it so the key's team is the one they read
+def stamp_request_team_id(request_data: dict[str, object], team_id: str | None) -> None:  # mutable-ok: stamps in place
+    """Set the key's team in `metadata`, the first bucket `_request_team_id` reads, over any client value."""
+    metadata: Final = request_data.get("metadata")
+    stamped: Final = {**(metadata if isinstance(metadata, dict) else {}), "user_api_key_team_id": team_id}
+    request_data["metadata"] = stamped  # rebind-ok: stamping the caller's request is this function's job
 
 
 def _unified_hook_fields(guardrail: "CustomGuardrail", request_data: Mapping[str, object]) -> Mapping[str, object]:
@@ -444,6 +468,8 @@ class CustomGuardrail(CustomLogger):
     logging_only_continue_on_input_failure: bool
     scan_tool_descriptions_as_text: bool | None = None
     scan_tool_calls_as_text: bool | None = None
+    team_id: str | None = None
+    team_submitted: bool = False
 
     stream_scope_default: GuardrailStreamScope = DEFAULT_GUARDRAIL_STREAM_SCOPE
     stream_scope_by_hook: tuple[tuple[str, GuardrailStreamScope], ...] = ()
@@ -1493,6 +1519,9 @@ class CustomGuardrail(CustomLogger):
             return is_streaming
         return not is_streaming
 
+    def team_scope_allows(self, data: Mapping[str, object]) -> bool:
+        return self.team_id is None or self.team_id == _request_team_id(data)
+
     def should_run_guardrail(
         self,
         data,
@@ -1502,6 +1531,9 @@ class CustomGuardrail(CustomLogger):
         Returns True if the guardrail should be run on the event_type
         """
         if self._suppressed_by_auto_router_compression():
+            return False
+
+        if not self.team_scope_allows(data):
             return False
 
         requested_guardrails: Final = self.get_guardrail_from_metadata(data)
@@ -1713,7 +1745,7 @@ class CustomGuardrail(CustomLogger):
 
         clean_guardrail_response = mask_credentials_in_payload(clean_guardrail_response)
 
-        slg: Final = StandardLoggingGuardrailInformation(
+        recorded_entry: Final = StandardLoggingGuardrailInformation(
             guardrail_name=self.guardrail_name,
             guardrail_provider=guardrail_provider,
             guardrail_mode=guardrail_mode,
@@ -1725,6 +1757,7 @@ class CustomGuardrail(CustomLogger):
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
         )
+        slg: Final = proxy_recorded(recorded_entry)
 
         def _append_guardrail_info(container: dict[str, object]) -> None:
             key: Final = "standard_logging_guardrail_information"
@@ -1969,9 +2002,128 @@ def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None
     if lp.get("metadata") is None:
         lp["metadata"] = {}
     existing: Final = lp["metadata"].setdefault("standard_logging_guardrail_information", [])
+    already_logged: Final = frozenset(map(id, existing))
     for entry in entries:
-        if entry not in existing:
+        if id(entry) not in already_logged and entry not in existing:
             existing.append(entry)
+
+
+def _guardrail_log_in(metadata: object) -> list[object] | None:
+    fields: Final = as_str_mapping(metadata)
+    log: Final = None if fields is None else fields.get("standard_logging_guardrail_information")
+    return cast("list[object]", log) if isinstance(log, list) else None  # cast-ok: list items are untyped
+
+
+def _metadata_in(litellm_params: object) -> object:
+    fields: Final = as_str_mapping(litellm_params)
+    return None if fields is None else fields.get("metadata")
+
+
+def guardrail_log_entries(request_data: Mapping[str, object]) -> tuple[StandardLoggingGuardrailInformation, ...]:
+    log: Final = _guardrail_log_in(request_data.get(get_metadata_variable_name_from_kwargs(request_data)))
+    if log is None:
+        return ()
+    return tuple(
+        cast(  # cast-ok: only the guardrail logging helpers write this metadata key
+            "list[StandardLoggingGuardrailInformation]", log
+        )
+    )
+
+
+def _name(entry: StandardLoggingGuardrailInformation) -> str | None:
+    if "guardrail_name" not in entry:
+        return None
+    return entry["guardrail_name"]
+
+
+def guardrail_log_entries_since(
+    request_data: Mapping[str, object],
+    logged_before: Sequence[StandardLoggingGuardrailInformation],
+    guardrail_name: str | None,
+) -> tuple[StandardLoggingGuardrailInformation, ...]:
+    earlier_ids: Final = frozenset(map(id, logged_before))
+    return tuple(
+        entry
+        for entry in guardrail_log_entries(request_data)
+        if id(entry) not in earlier_ids and _name(entry) == guardrail_name
+    )
+
+
+def clear_masked_entity_counts(entries: Iterable[StandardLoggingGuardrailInformation]) -> None:
+    for entry in entries:
+        entry["masked_entity_count"] = {}
+
+
+def _summed(earlier: float | None, later: float | None) -> float | None:
+    present: Final = tuple(value for value in (earlier, later) if value is not None)
+    return sum(present) if present else None
+
+
+def _summed_usage(earlier: Mapping[str, int] | None, later: Mapping[str, int] | None) -> dict[str, int]:
+    both: Final = (earlier or {}, later or {})
+    return {key: both[0].get(key, 0) + both[1].get(key, 0) for key in {**both[0], **both[1]}}
+
+
+def _summed_unit_costs(
+    earlier: Mapping[str, float | None] | None, later: Mapping[str, float | None] | None
+) -> dict[str, float | None] | None:
+    if earlier is None and later is None:
+        return None
+    both: Final = (earlier or {}, later or {})
+    return {key: _summed(both[0].get(key), both[1].get(key)) for key in {**both[0], **both[1]}}
+
+
+def _usage(entry: StandardLoggingGuardrailInformation) -> Mapping[str, int] | None:
+    if "guardrail_usage" not in entry:
+        return None
+    return entry["guardrail_usage"]
+
+
+def _cost(entry: StandardLoggingGuardrailInformation) -> float | None:
+    if "guardrail_cost" not in entry:
+        return None
+    return entry["guardrail_cost"]
+
+
+def _unit_costs(entry: StandardLoggingGuardrailInformation) -> Mapping[str, float | None] | None:
+    if "guardrail_cost_by_unit" not in entry:
+        return None
+    return entry["guardrail_cost_by_unit"]
+
+
+def _folded_entry(
+    earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
+) -> StandardLoggingGuardrailInformation:
+    timed: Final = later | StandardLoggingGuardrailInformation(
+        start_time=earlier.get("start_time"), duration=_summed(earlier.get("duration"), later.get("duration"))
+    )
+    if "guardrail_usage" not in earlier and "guardrail_usage" not in later:
+        return timed
+    return timed | StandardLoggingGuardrailInformation(
+        guardrail_usage=_summed_usage(_usage(earlier), _usage(later)),
+        guardrail_cost=_summed(_cost(earlier), _cost(later)),
+        guardrail_cost_by_unit=_summed_unit_costs(_unit_costs(earlier), _unit_costs(later)),
+    )
+
+
+def fold_guardrail_log_entries(
+    request_data: Mapping[str, object],
+    earlier: StandardLoggingGuardrailInformation,
+    later: StandardLoggingGuardrailInformation,
+) -> StandardLoggingGuardrailInformation:
+    folded: Final = _folded_entry(earlier, later)
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
+    metadata_dicts: Final = (
+        request_data.get(get_metadata_variable_name_from_kwargs(request_data)),
+        _metadata_in(attribute_or_none(logging_obj, "litellm_params")),
+        _metadata_in(None if model_call_details is None else model_call_details.get("litellm_params")),
+    )
+    logs: Final = tuple(_guardrail_log_in(metadata) for metadata in metadata_dicts)
+    for log in logs:
+        if log is not None:
+            log[:] = tuple(folded if entry is later else entry for entry in log if entry is not earlier)
+    return folded
 
 
 def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:

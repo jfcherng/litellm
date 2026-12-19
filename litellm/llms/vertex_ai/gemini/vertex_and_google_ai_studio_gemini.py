@@ -8,7 +8,8 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from functools import lru_cache, partial
+from dataclasses import dataclass, replace
+from functools import lru_cache, partial, reduce
 from itertools import chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Protocol, Union, cast, get_args
@@ -92,6 +93,7 @@ from litellm.types.llms.vertex_ai import (
     GeminiImageURLListItem,
     GeminiThinkingConfig,
     GenerateContentResponseBody,
+    HttpxContentType,
     HttpxPartType,
     LogprobsResult,
     PromptFeedback,
@@ -126,6 +128,7 @@ from ..common_utils import (
     build_vertex_schema,
     enums_fit,
     gemini_media_capability,
+    gemini_row_flag,
     has_bare_root_union,
     has_const,
     parameters_json_schema_for,
@@ -173,6 +176,13 @@ from .rejected_thought_signature_retry import (
     post_with_accepted_thought_signatures_async,
     post_with_accepted_thought_signatures_sync,
     with_placeholder_thought_signatures,
+)
+from .streamed_function_call_args import (
+    ArgumentsFragment,
+    OpenCall,
+    StreamedFunctionCallPart,
+    advance,
+    close,
 )
 from .transformation import (
     async_transform_request_body,
@@ -1208,21 +1218,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         return cls._is_gemini_3_or_newer(model)
 
     @staticmethod
-    def _forward_gemini_function_call_id(model: str) -> bool:
+    def _forward_gemini_function_call_id(model: str, custom_llm_provider: str | None = None) -> bool:
         """
         Whether to include `id` on function_call / function_response parts.
 
         Gemini 3+ accepts (and returns) `id` for strict tool-call matching, on Vertex AI and
         Google AI Studio alike. Older Gemini models reject the field with HTTP 400.
         """
-        return VertexGeminiConfig._is_gemini_3_or_newer(model)
+        return gemini_row_flag(model, "gemini_supports_function_call_id", custom_llm_provider=custom_llm_provider)
 
     @classmethod
     def forward_gemini_function_call_id(
         cls,
         model: str,
+        custom_llm_provider: str | None = None,
     ) -> bool:
-        return cls._forward_gemini_function_call_id(model)
+        return cls._forward_gemini_function_call_id(model, custom_llm_provider)
 
     @classmethod
     def supports_multimodal_function_responses(cls, model: str, custom_llm_provider: str | None = None) -> bool:
@@ -1231,8 +1242,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
 
     def _supports_penalty_parameters(self, model: str) -> bool:
-        # Gemini 3 models do not support penalty parameters
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if not gemini_row_flag(model, "gemini_supports_penalty_parameters", custom_llm_provider=self._route):
             return False
         unsupported_models: Final = ["gemini-2.5-pro-preview-06-05"]
         if model in unsupported_models:
@@ -1321,7 +1331,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if self._supports_penalty_parameters(model):
             supported_params.extend(["frequency_penalty", "presence_penalty"])
 
-        if supports_reasoning(model) or self._is_gemini_3_or_newer(model):
+        if supports_reasoning(model) or gemini_row_flag(
+            model, "gemini_uses_thinking_level", custom_llm_provider=self._route
+        ):
             supported_params.append("reasoning_effort")
             supported_params.append("thinking")
 
@@ -1921,7 +1933,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         # Automatically use responseJsonSchema for Gemini 2.0+ models
         # responseJsonSchema uses standard JSON Schema format and supports additionalProperties
         # For older models (Gemini 1.5), fall back to responseSchema (OpenAPI format)
-        use_json_schema: Final = supports_response_json_schema(model)
+        use_json_schema: Final = supports_response_json_schema(model, self._route)
 
         if not use_json_schema:
             # For responseSchema, remove 'additionalProperties' (not supported)
@@ -1961,7 +1973,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Requires propertyOrdering
                 optional_params["response_schema"] = with_enums_that_fit(
                     partial(self._map_response_schema, schema),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums
+                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
                 )
 
@@ -1980,13 +1993,17 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         match reasoning_effort:
             case {"summary": str()}:
                 return True
+            case {"summary": None}:
+                return False
             case _:
                 return None
 
     @staticmethod
-    def _map_reasoning_effort(effort: str, model: str, reasoning_effort: object) -> GeminiThinkingConfig:
+    def _map_reasoning_effort(
+        effort: str, model: str, reasoning_effort: object, custom_llm_provider: str | None = None
+    ) -> GeminiThinkingConfig:
         include_thoughts: Final = VertexGeminiConfig._include_thoughts_requested_by_reasoning_effort(reasoning_effort)
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             return VertexGeminiConfig._map_reasoning_effort_to_thinking_level(effort, model, include_thoughts)
         return VertexGeminiConfig._map_reasoning_effort_to_thinking_budget(effort, model, include_thoughts)
 
@@ -2151,6 +2168,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _map_thinking_param(
         thinking_param: AnthropicThinkingParam,
         model: str | None = None,
+        custom_llm_provider: str | None = None,
     ) -> GeminiThinkingConfig:
         thinking_enabled: Final = thinking_param.get("type") == "enabled"
         thinking_budget: Final = thinking_param.get("budget_tokens")
@@ -2160,7 +2178,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         params: Final[GeminiThinkingConfig] = {}
 
         # For Gemini 3+ models, use thinkingLevel instead of thinkingBudget
-        if model and VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if model and gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             if thinking_enabled:
                 if thinking_budget == 0:
                     params["includeThoughts"] = False
@@ -2413,7 +2431,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     allow_parameters_json_schema,
                     keep_search_tools_with_functions=keep_search_tools_with_functions,
                 ),
-                allow_integer_enums and self._is_gemini_3_or_newer(model),
+                allow_integer_enums
+                and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                 has_const(cast(JsonValue, request_params[param])),  # cast-ok: tools are JSON request data
             )
             for param in tool_params
@@ -2537,7 +2556,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         allow_parameters_json_schema,
                         keep_search_tools_with_functions=keeps_search_tools_with_functions,
                     ),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums
+                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
                 )
                 optional_params = self._add_tools_to_optional_params(optional_params, list(mapped_tools))
@@ -2578,7 +2598,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     )
                     optional_params["thinkingConfig"] = self._without_undeclared_thinking_level(
                         VertexGeminiConfig._map_reasoning_effort(
-                            effort=effort_value, model=model, reasoning_effort=value
+                            effort=effort_value,
+                            model=model,
+                            reasoning_effort=value,
+                            custom_llm_provider=self._route,
                         ),
                         model=model,
                         drop_params=drop_params,
@@ -2594,6 +2617,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["thinkingConfig"] = VertexGeminiConfig._map_thinking_param(
                     cast(AnthropicThinkingParam, value),
                     model=model,
+                    custom_llm_provider=self._route,
                 )
             elif param == "modalities" and isinstance(value, list):
                 response_modalities = self.map_response_modalities(value)
@@ -2961,24 +2985,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         else {**_function_chunk}
                     )
                 else:
-                    _tool_response_chunk: ChatCompletionToolCallChunk = {
-                        "id": f"call_{uuid.uuid4().hex[:28]}",
-                        "type": "function",
-                        "function": _function_chunk,
-                        "index": cumulative_tool_call_idx,
-                    }
-                    # Gemini 3.5+ returns a stable native `id`; prefer it over
-                    # the synthetic call_<uuid> so the same value can be echoed
-                    # back on the matching `functionResponse`.
-                    if gemini_call_id:
-                        _tool_response_chunk["id"] = gemini_call_id
-                    if thought_signature:
-                        _tool_response_chunk["provider_specific_fields"] = {"thought_signature": thought_signature}
-                    if thought_signature and thought_signature_in_tool_call_id:
-                        _tool_response_chunk["id"] = encode_tool_call_id_with_signature(
-                            _tool_response_chunk["id"] or "", thought_signature
+                    _tools.append(
+                        _tool_call_chunk(
+                            index=cumulative_tool_call_idx,
+                            function=_function_chunk,
+                            gemini_call_id=gemini_call_id,
+                            thought_signature=thought_signature,
+                            thought_signature_in_tool_call_id=thought_signature_in_tool_call_id,
                         )
-                    _tools.append(_tool_response_chunk)
+                    )
                 cumulative_tool_call_idx += 1
         if len(_tools) == 0:
             tools: list[ChatCompletionToolCallChunk] | None = None
@@ -3614,6 +3629,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         thought_signature_in_tool_call_id: bool = True,
         keeps_requested_audio_format: bool = False,
         wraps_raw_audio_as_wav: bool = False,
+        streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list, list, int]:
         """
         Helper method to process candidates and extract metadata
@@ -3727,11 +3743,18 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     logprobs_result=candidate["logprobsResult"]
                 )
 
-            if tools:
-                chat_completion_message["tool_calls"] = tools
+            candidate_tools, candidate_function = _with_streamed_calls(
+                streamed_function_calls.get(candidate.get("index", idx), ()),
+                tools,
+                functions,
+                calls_as_function=is_function_call(standard_optional_params) is True,
+                thought_signature_in_tool_call_id=thought_signature_in_tool_call_id,
+            )
+            if candidate_tools:
+                chat_completion_message["tool_calls"] = list(candidate_tools)
 
-            if functions is not None:
-                chat_completion_message["function_call"] = functions
+            if candidate_function is not None:
+                chat_completion_message["function_call"] = candidate_function
 
             if thinking_blocks is not None:
                 chat_completion_message["thinking_blocks"] = thinking_blocks
@@ -3771,8 +3794,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     chat_completion_message=chat_completion_message,
                     candidate=candidate,
                     idx=idx,
-                    tools=tools,
-                    functions=functions,
+                    tools=list(candidate_tools) or None,
+                    functions=candidate_function,
                     chat_completion_logprobs=chat_completion_logprobs,
                     image_response=image_response,
                     audio_response=audio_response,
@@ -3812,6 +3835,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         cumulative_tool_call_index: int = 0,
         thought_signature_in_tool_call_id: bool = True,
         keeps_requested_audio_format: bool = False,
+        *,
+        streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
         list[dict[str, object]],
@@ -3826,6 +3851,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             cumulative_tool_call_index,
             thought_signature_in_tool_call_id,
             keeps_requested_audio_format,
+            streamed_function_calls=streamed_function_calls,
         )
 
     def transform_response(
@@ -3997,7 +4023,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
 
             ## ADD SERVICE TIER ##
-            response_headers: Final = getattr(raw_response, "headers", None)
+            response_headers: Final = raw_response.headers if hasattr(raw_response, "headers") else None
             service_tier: Final = _response_service_tier(
                 _response_header(response_headers, "x-gemini-service-tier") if response_headers else None,
                 traffic_type,
@@ -4586,6 +4612,7 @@ class VertexLLM(VertexBase):
             "logging_obj": logging_obj,
             "custom_llm_provider": custom_llm_provider,
             "litellm_params": litellm_params,
+            "stream": stream is True,
         }
 
         ### ROUTING (ASYNC, STREAMING, SYNC)
@@ -4839,6 +4866,134 @@ def _provider_finish_reasons(
     )
 
 
+def _tool_call_chunk(
+    index: int,
+    function: ChatCompletionToolCallFunctionChunk,
+    gemini_call_id: str | None,
+    thought_signature: str | None,
+    thought_signature_in_tool_call_id: bool,
+) -> ChatCompletionToolCallChunk:
+    call_id: Final = gemini_call_id or f"call_{uuid.uuid4().hex[:28]}"
+    chunk: Final = ChatCompletionToolCallChunk(
+        id=encode_tool_call_id_with_signature(call_id, thought_signature)
+        if thought_signature and thought_signature_in_tool_call_id
+        else call_id,
+        type="function",
+        function=function,
+        index=index,
+    )
+    if not thought_signature:
+        return chunk
+    return cast(  # cast-ok: OpenAI tool call chunks carry provider_specific_fields as an extra key
+        ChatCompletionToolCallChunk, {**chunk, "provider_specific_fields": {"thought_signature": thought_signature}}
+    )
+
+
+def _streamed_tool_call_chunk(
+    fragment: ArgumentsFragment, thought_signature_in_tool_call_id: bool
+) -> ChatCompletionToolCallChunk:
+    header: Final = fragment.header
+    if header is None:
+        return ChatCompletionToolCallChunk(
+            id=None,
+            type="function",
+            function=ChatCompletionToolCallFunctionChunk(name=None, arguments=fragment.arguments),
+            index=fragment.index,
+        )
+    return _tool_call_chunk(
+        index=fragment.index,
+        function=ChatCompletionToolCallFunctionChunk(name=header.name, arguments=fragment.arguments),
+        gemini_call_id=header.gemini_id,
+        thought_signature=header.thought_signature,
+        thought_signature_in_tool_call_id=thought_signature_in_tool_call_id,
+    )
+
+
+def _streamed_function_chunk(fragments: Sequence[ArgumentsFragment]) -> ChatCompletionToolCallFunctionChunk:
+    header: Final = next((fragment.header for fragment in fragments if fragment.header is not None), None)
+    arguments: Final = "".join(fragment.arguments for fragment in fragments)
+    if header is None or not header.thought_signature:
+        return ChatCompletionToolCallFunctionChunk(name=None if header is None else header.name, arguments=arguments)
+    return ChatCompletionToolCallFunctionChunk(
+        name=header.name,
+        arguments=arguments,
+        provider_specific_fields={"thought_signature": header.thought_signature},
+    )
+
+
+def _with_streamed_calls(
+    streamed: Sequence[ArgumentsFragment],
+    tools: Sequence[ChatCompletionToolCallChunk] | None,
+    function: ChatCompletionToolCallFunctionChunk | None,
+    calls_as_function: bool,
+    thought_signature_in_tool_call_id: bool,
+) -> tuple[tuple[ChatCompletionToolCallChunk, ...], ChatCompletionToolCallFunctionChunk | None]:
+    if not streamed:
+        return tuple(tools or ()), function
+    if calls_as_function:
+        return tuple(tools or ()), _streamed_function_chunk(streamed)
+    streamed_tools: Final = (
+        _streamed_tool_call_chunk(fragment, thought_signature_in_tool_call_id) for fragment in streamed
+    )
+    return (*streamed_tools, *(tools or ())), function
+
+
+def _is_streamed_function_call(part: HttpxPartType) -> bool:
+    function_call: Final = part.get("functionCall")
+    return function_call is not None and "args" not in function_call
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamedParts:
+    open_call: OpenCall | None
+    next_index: int
+    fragments: tuple[ArgumentsFragment, ...]
+
+
+def _fold_streamed_part(fold: _StreamedParts, part: HttpxPartType) -> _StreamedParts:
+    if _is_streamed_function_call(part):
+        step: Final = advance(fold.open_call, StreamedFunctionCallPart.model_validate(part), fold.next_index)
+        return _StreamedParts(step.state, step.next_index, (*fold.fragments, *step.fragments))
+    if "functionCall" in part and fold.open_call is not None:
+        return _StreamedParts(None, fold.next_index, (*fold.fragments, close(fold.open_call)))
+    return fold
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamedCandidates:
+    open_calls: Mapping[int, OpenCall]
+    next_index: int
+    candidates: tuple[Candidates, ...]
+    fragments: Mapping[int, tuple[ArgumentsFragment, ...]]
+
+
+def _touches_streamed_call(part: HttpxPartType, open_call: OpenCall | None) -> bool:
+    return _is_streamed_function_call(part) or ("functionCall" in part and open_call is not None)
+
+
+def _take_streamed_function_calls(
+    streamed: _StreamedCandidates, position_and_candidate: tuple[int, Candidates]
+) -> _StreamedCandidates:
+    position, candidate = position_and_candidate
+    choice_index: Final = candidate.get("index", position)
+    content: Final = candidate.get("content") or HttpxContentType()
+    parts: Final = content.get("parts") or []
+    open_call: Final = streamed.open_calls.get(choice_index)
+    if not any(_touches_streamed_call(part, open_call) for part in parts):
+        return replace(streamed, candidates=(*streamed.candidates, candidate))
+    folded: Final = reduce(_fold_streamed_part, parts, _StreamedParts(open_call, streamed.next_index, ()))
+    other_calls: Final = {index: call for index, call in streamed.open_calls.items() if index != choice_index}
+    kept_parts: Final = [part for part in parts if not _is_streamed_function_call(part)]
+    return _StreamedCandidates(
+        open_calls=MappingProxyType(
+            other_calls if folded.open_call is None else {**other_calls, choice_index: folded.open_call}
+        ),
+        next_index=folded.next_index,
+        candidates=(*streamed.candidates, candidate | {"content": content | {"parts": kept_parts}}),
+        fragments=MappingProxyType({**streamed.fragments, choice_index: folded.fragments}),
+    )
+
+
 class ModelResponseIterator:
     def __init__(
         self,
@@ -4867,6 +5022,7 @@ class ModelResponseIterator:
         )
         self.cumulative_tool_call_index: int = 0
         self.has_seen_tool_calls: bool = False
+        self._open_function_calls: Mapping[int, OpenCall] = MappingProxyType({})
         self._resume = resume
         self._output_cap = continuation_cap_of(resume.request_body) if resume is not None else None
         self._keeps_requested_audio_format: Final = returns_provider_audio or (
@@ -4922,11 +5078,25 @@ class ModelResponseIterator:
             message=f"{error_status} - {error_message}",
         )
 
+    def _ends_with_tool_calls(self, choice_index: int) -> bool:
+        return self.has_seen_tool_calls and choice_index not in self._open_function_calls
+
     def _apply_stream_candidates(
         self,
         _candidates: list[Candidates],
         model_response: "ModelResponseStream",
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+        streamed: Final = reduce(
+            _take_streamed_function_calls,
+            enumerate(_candidates),
+            _StreamedCandidates(
+                open_calls=self._open_function_calls,
+                next_index=self.cumulative_tool_call_index,
+                candidates=(),
+                fragments=MappingProxyType({}),
+            ),
+        )
+        self._open_function_calls = streamed.open_calls
         (
             grounding_metadata,
             url_context_metadata,
@@ -4934,12 +5104,13 @@ class ModelResponseIterator:
             citation_metadata,
             self.cumulative_tool_call_index,
         ) = VertexGeminiConfig.process_candidates(
-            _candidates,
+            list(streamed.candidates),
             model_response,
             self.logging_obj.optional_params,
-            cumulative_tool_call_index=self.cumulative_tool_call_index,
+            cumulative_tool_call_index=streamed.next_index,
             thought_signature_in_tool_call_id=self.thought_signature_in_tool_call_id,
             keeps_requested_audio_format=self._keeps_requested_audio_format,
+            streamed_function_calls=streamed.fragments,
         )
 
         # Track whether tool_calls have been seen across streaming chunks.
@@ -4963,7 +5134,7 @@ class ModelResponseIterator:
                 finish_reason_str = candidate.get("finishReason")
                 mapped_finish_reason = None
                 if finish_reason_str is not None:
-                    if self.has_seen_tool_calls:
+                    if self._ends_with_tool_calls(candidate.get("index", 0)):
                         mapped_finish_reason = "tool_calls"
                     else:
                         mapped_finish_reason = VertexGeminiConfig.check_finish_reason(None, finish_reason_str)
@@ -4976,15 +5147,26 @@ class ModelResponseIterator:
                 )
                 model_response.choices.append(choice)
 
+        native_finish_reasons: Final = MappingProxyType(
+            {
+                candidate.get("index", position): candidate.get("finishReason")
+                for position, candidate in enumerate(_candidates)
+            }
+        )
         # Also handle the case where the final chunk has empty
         # content (e.g. text:"") WITH finishReason. In this case
         # _process_candidates DOES create a choice, but maps
         # finishReason="STOP" to "stop" because the current chunk
         # has no tool_calls. Override if we saw tool_calls earlier.
-        if self.has_seen_tool_calls:
-            for choice in model_response.choices:
-                if choice.finish_reason == "stop":
-                    choice.finish_reason = "tool_calls"
+        for choice in model_response.choices:
+            if choice.finish_reason == "stop" and self._ends_with_tool_calls(choice.index):
+                choice.finish_reason = "tool_calls"
+            elif (
+                choice.finish_reason in ("tool_calls", "function_call")
+                and choice.index in self._open_function_calls
+                and (native_finish_reason := native_finish_reasons.get(choice.index)) is not None
+            ):
+                choice.finish_reason = VertexGeminiConfig.check_finish_reason(None, native_finish_reason)
 
         VertexGeminiConfig.set_stream_metadata_on_response(
             model_response,

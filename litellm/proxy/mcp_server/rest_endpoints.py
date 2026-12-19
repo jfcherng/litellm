@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,13 +20,13 @@ from typing_extensions import Never, ReadOnly
 
 from litellm._logging import verbose_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_TOOL_LISTING_TIMEOUT
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
     ModifyResponseException,
 )
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
@@ -36,6 +37,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
+    MCPOAuthEndpointRefused,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -963,6 +965,19 @@ if MCP_AVAILABLE:
         except ProxyRateLimitError:
             raise
         except MCPServerListError as e:
+            refusal: Final = next(
+                (cause for cause in iter_exception_tree(e) if isinstance(cause, MCPOAuthEndpointRefused)), None
+            )
+            if refusal is not None:
+                detail: Final = (
+                    f"OAuth {refusal.field} was refused. "
+                    "Ask an admin to verify the saved URL and, if its host is trusted, add it to user_url_allowed_hosts."
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail=detail,
+                    headers={"WWW-Authenticate": f"Bearer error_description={json.dumps(detail)}"},
+                ) from e
             fault: Final = classify_list_exception(e)
             verbose_logger.info("Listing tools from %s failed with a %s fault", server.name, fault.tag)
             raise HTTPException(

@@ -33,6 +33,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from starlette.datastructures import URL
+from starlette.routing import Mount
 
 import litellm
 import litellm.proxy.proxy_server as proxy_server_module
@@ -69,8 +70,10 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge import _rust
+from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
@@ -878,8 +881,15 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     assert "login" in response.text
 
 
-def test_admin_ui_export_serves_nested_extensionless_routes():
-    out_dir = Path(litellm.__file__).parent / "proxy" / "_experimental" / "out"
+def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    (out_dir / "_next").mkdir(parents=True)
+    (out_dir / "index.html").write_text("<html>Dashboard</html>")
+    callback_html = out_dir / "mcp" / "oauth" / "callback.html"
+    callback_html.parent.mkdir(parents=True)
+    callback_html.write_text("<html>MCP OAuth callback</html>")
+    proxy_server_module._restructure_ui_html_files(str(out_dir))
+
     assert out_dir.is_dir(), f"missing UI export at {out_dir}"
 
     nested_html_offenders = [
@@ -912,6 +922,29 @@ def test_admin_ui_export_serves_nested_extensionless_routes():
     landed = client.get("/ui/mcp/oauth/callback?code=abc&state=xyz")
     assert landed.status_code == 200
     assert "<html" in landed.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_location"),
+    (
+        ("/ui", "/ui/"),
+        ("/ui/connect?connect_flow=x%2By&state=z", "/ui/connect/?connect_flow=x%2By&state=z"),
+    ),
+)
+def test_ui_slash_redirects_stay_on_the_public_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected_location: str
+) -> None:
+    (tmp_path / "connect").mkdir()
+    (tmp_path / "connect" / "index.html").write_text("Connect")
+    (tmp_path / "index.html").write_text("Dashboard")
+    ui: Final = Mount("/ui", app=StaticFiles(directory=tmp_path, html=True))
+    monkeypatch.setattr(app.router, "routes", [ui, *app.routes])
+    client: Final = TestClient(app, base_url="http://dashboard.example")
+
+    response: Final = client.head(path, headers={"Host": "internal.example"}, follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == expected_location
 
 
 def test_restructure_always_happens(monkeypatch):
@@ -1822,6 +1855,7 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
     # Mock the Prisma import
     monkeypatch.setattr("litellm.proxy.proxy_server.PrismaClient", MockPrisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
 
     # Create test app
     app = FastAPI()
@@ -1929,35 +1963,39 @@ async def test_proxy_startup_refuses_an_unsafe_master_key_even_when_the_database
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_reads_fips_mode_from_the_config_file(
+async def test_a_fips_build_refuses_to_start_where_openssl_does_not_enforce_fips_whatever_the_config_says(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from litellm.proxy.common_utils.fips import FipsModeError
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": True})
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": False})
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "false")
+    monkeypatch.setattr(_rust, "fips_build", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: False)
 
-    with pytest.raises(FipsModeError, match=r"general_settings\.fips_mode is on but OpenSSL does not enforce FIPS"):
+    with pytest.raises(FipsModeError, match=r"^This FIPS build of LiteLLM needs an OpenSSL that enforces FIPS\."):
         async with proxy_startup_event(FastAPI()):
             pass
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_refuses_a_fips_mode_reference_to_an_unset_variable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("fips_mode", [True, "os.environ/FIPS_MODE_NOT_SET"], ids=["true", "unset-reference"])
+async def test_a_standard_build_starts_in_standard_mode_with_fips_mode_left_in_the_config_and_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fips_mode: object
 ) -> None:
-    from litellm.proxy.common_utils.fips import FipsModeError
+    from litellm.proxy.common_utils.fips import fips_mode_active
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_with_general_settings(
-        monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": "os.environ/FIPS_MODE_NOT_SET"}
-    )
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": fips_mode})
     monkeypatch.delenv("FIPS_MODE_NOT_SET", raising=False)
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "true")
+    monkeypatch.setattr(_rust, "fips_build", lambda: False)
 
-    with pytest.raises(FipsModeError, match=r"general_settings\.fips_mode has no value"):
-        async with proxy_startup_event(FastAPI()):
-            pass
+    async with proxy_startup_event(FastAPI()):
+        started_in_fips_mode: Final = fips_mode_active()
+    assert started_in_fips_mode is False
 
 
 _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
@@ -1966,9 +2004,10 @@ _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
 def _boot_in_fips_mode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
-    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": master_key, "fips_mode": True})
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": master_key})
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setattr(_rust, "fips_build", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
 
@@ -1977,9 +2016,9 @@ def _boot_in_fips_mode(
 @pytest.mark.parametrize(
     "master_key, environment, refusal",
     [
-        (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"but LITELLM_SALT_KEY is too short"),
-        ("sk-a-safe-master-key", {}, r"but LITELLM_SALT_KEY is not set"),
-        (_HEX_KEY, {}, r"but LITELLM_SALT_KEY is not set"),
+        (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"^LITELLM_SALT_KEY is too short for this FIPS build"),
+        ("sk-a-safe-master-key", {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
+        (_HEX_KEY, {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
     ],
     ids=["13-byte-salt-key-and-hex-master-key", "20-byte-master-key-and-no-salt-key", "hex-master-key-and-no-salt-key"],
 )
@@ -2009,7 +2048,7 @@ async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_11
 async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
-    from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_active
+    from litellm.proxy.common_utils.fips import fips_mode_active
     from litellm.proxy.proxy_server import proxy_startup_event
 
     _boot_in_fips_mode(monkeypatch, tmp_path, master_key, environment)
@@ -2018,7 +2057,7 @@ async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bi
         async with proxy_startup_event(FastAPI()):
             started_in_fips_mode: Final = fips_mode_active()
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     assert started_in_fips_mode is True
 
 
@@ -2117,6 +2156,7 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
 
     with (
@@ -2141,6 +2181,7 @@ async def test_proxy_startup_after_a_failed_migration_does_not_reuse_the_closed_
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _PrismaClientWhoseDatabaseRejectsQueries())
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
     with pytest.raises(RuntimeError, match="permission denied"):
         async with proxy_startup_event(FastAPI()):
@@ -2195,6 +2236,8 @@ class _ShutdownAwarePrisma(MockPrisma):
     def __init__(self):
         super().__init__()
         self.stop_background_tasks = AsyncMock()
+        self.health_check = AsyncMock()
+        self.attempt_db_reconnect = AsyncMock(return_value=False)
 
 
 @pytest.mark.asyncio
@@ -2211,6 +2254,7 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
     monkeypatch.setenv("CONFIG_FILE_PATH", str(config_path))
     monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
 
     async with proxy_startup_event(FastAPI()):
@@ -2221,6 +2265,91 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
         "stopped_after_shutdown": fake_prisma.stop_background_tasks.await_count,
     }
     assert actual == {"stopped_while_serving": 0, "stopped_after_shutdown": 1}
+
+
+def _unreachable_pool_failure(pool: str) -> Exception:
+    from litellm.rust_bridge._rust import RustDatabaseFailure
+
+    if pool == "Prisma":
+        return httpx.ConnectError("All connection attempts failed")
+    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    failure.unavailable = True
+    failure.tls_rejected = pool == "Rust TLS"
+    return failure
+
+
+def _boot_with_one_unreachable_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
+) -> Exception:
+    from litellm.rust_bridge._rust import RustDatabase
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": MASTER_KEY, **general_settings})
+    prisma: Final = _ShutdownAwarePrisma()
+    failure: Final = _unreachable_pool_failure(pool)
+    if pool == "Prisma":
+        prisma.health_check.side_effect = failure
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
+    monkeypatch.setattr(RustDatabase, "health_check", AsyncMock(side_effect=None if pool == "Prisma" else failure))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://litellm@db.invalid/proxy")
+    monkeypatch.delenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", raising=False)
+    return failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pool", "general_settings"),
+    [
+        pytest.param("Prisma", {}, id="Prisma"),
+        pytest.param("Rust", {}, id="Rust"),
+        pytest.param("Rust TLS", {"allow_requests_on_db_unavailable": True}, id="Rust TLS with outages tolerated"),
+    ],
+)
+async def test_proxy_startup_refuses_a_database_one_pool_cannot_reach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
+) -> None:
+    """Key reads run on the Rust pool and most other queries on Prisma, so a proxy that boots without either
+    fails requests while the other pool makes it look healthy. A TLS failure never clears on its own, so the
+    outage opt-in does not cover it."""
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    failure: Final = _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
+
+    with pytest.raises(type(failure)) as refused:
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    assert refused.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool", ["Prisma", "Rust"])
+@pytest.mark.parametrize(
+    ("general_settings", "environment"),
+    [
+        pytest.param({"allow_requests_on_db_unavailable": True}, {}, id="outage tolerated by the operator"),
+        pytest.param({}, {"DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP": "true"}, id="startup health check disabled"),
+    ],
+)
+async def test_proxy_startup_keeps_booting_with_an_unreachable_pool_when_the_operator_asks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pool: str,
+    general_settings: Mapping[str, bool],
+    environment: Mapping[str, str],
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    async with proxy_startup_event(FastAPI()) as state:
+        assert state["database"].native is not None
 
 
 def test_team_info_masking():
@@ -6389,8 +6518,8 @@ async def test_model_info_v1_oci_secrets_not_leaked():
 
 def test_model_info_v1_list_skips_fastapi_jsonable_encoder(monkeypatch):
     """
-    /model/info serializes its multi-megabyte listing itself with orjson. FastAPI must not
-    re-walk the payload through `jsonable_encoder`, while values orjson cannot encode natively
+    /model/info serializes its multi-megabyte listing itself with meteorjson. FastAPI must not
+    re-walk the payload through `jsonable_encoder`, while values meteorjson cannot encode natively
     still come out as JSON.
     """
     created_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -6664,12 +6793,10 @@ async def test_tag_cache_update_multiple_tags():
 
 
 @pytest.mark.asyncio
-async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
+async def test_update_cache_adds_spend_without_moving_the_entry_deadline():
     """
-    Regression for LIT-3338: the spend-update writeback must honor
-    ``user_api_key_cache_ttl`` (configured as ``default_in_memory_ttl``) instead of
-    a hardcoded 60s, otherwise every priced request resets an active key's cache
-    entry back to 60s and the configured TTL is never observed.
+    Regression for LIT-3338: a priced request must not reset an active entry's
+    deadline, so the entry expires on the TTL it was loaded with.
     """
     cache, fake = shared_cache(default_in_memory_ttl=300)
     cache.set_local(AuthObject.tag("active-tag"), {"tag_name": "active-tag", "spend": 1.0}, 60)
@@ -6685,10 +6812,36 @@ async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
         cache=cache,
     )
 
-    stored, ttl = fake.memory["tag:active-tag"]
-    assert ttl == 300
-    assert stored["spend"] == 6.0
+    assert fake.memory["tag:active-tag"] == ({"tag_name": "active-tag", "spend": 6.0}, 60)
     assert fake.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "ids"),
+    [
+        pytest.param(AuthObject.user("u1"), {"user_id": "u1"}, id="user"),
+        pytest.param(AuthObject.end_user("e1"), {"end_user_id": "e1"}, id="end_user"),
+        pytest.param(AuthObject.team("t1"), {"team_id": "t1"}, id="team"),
+        pytest.param(AuthObject.tag("g1"), {"tags": ["g1"]}, id="tag"),
+    ],
+)
+async def test_update_cache_does_not_recreate_an_evicted_object(key: AuthObject, ids: dict[str, object]):
+    """An object a peer's update evicted must stay evicted when a finished request adds its spend."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    cache.set_local(key, {"models": ["old-model"], "spend": 1.0}, None)
+    cache.delete_local(key.key)
+
+    await litellm.proxy.proxy_server.update_cache(
+        **{"token": None, "user_id": None, "end_user_id": None, "team_id": None, **ids},
+        response_cost=5.0,
+        parent_otel_span=None,
+        cache=cache,
+    )
+
+    assert cache.get_local(key) is None
 
 
 @pytest.mark.asyncio
@@ -7587,7 +7740,7 @@ async def test_async_data_generator_cleanup_on_early_exit():
     from litellm.proxy.proxy_server import async_data_generator
     from litellm.proxy.utils import ProxyLogging
 
-    mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+    mock_user_api_key_dict = UserAPIKeyAuth()
     mock_request_data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "test"}],
@@ -7736,7 +7889,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_before_returning_
             cleanup_ran.append(True)
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         await gen.aclose()
 
@@ -7797,7 +7950,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_while_a_keepalive
         patch.object(litellm, "sse_keepalive_ping_interval_seconds", 1.0),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)),
     ):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         heartbeat = await gen.__anext__()
         await gen.aclose()
@@ -9718,7 +9871,7 @@ async def test_increment_spend_counter_invalidates_stale_cache_on_redis_failure(
     spend = FakeSpendCounters(memory={"spend:team:redis-fail": 4.0}, fail=True)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps.increment_spend_counter_cache(counter_key="spend:team:redis-fail", increment=0.5)
 
     assert spend.memory == {}
@@ -11468,6 +11621,17 @@ class TestTransformRequestBannedParams:
             f"Expected 400 for banned param '{banned}', got {response.status_code}: {response.json()}"
         )
 
+    def test_service_key_document_in_api_key_is_rejected(self, client: TestClient) -> None:
+        document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+        response: Final = client.post(
+            "/utils/transform_request",
+            json={"call_type": "completion", "request_body": {"model": "sap/gpt-4o", "api_key": document}},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "api_key is not allowed in request body" in response.json()["detail"]["error"]
+
 
 class TestTransformRequestOffEventLoop:
     @pytest.fixture
@@ -11510,6 +11674,45 @@ class TestTransformRequestOffEventLoop:
         assert response.status_code == 200, response.text
         assert response.json()["raw_request_body"]["model"] == "gpt-5.6-sol"
         assert seen == {"on_event_loop": False}, "return_raw_request ran on the event loop thread"
+
+
+@pytest.mark.parametrize(
+    ("field", "direction", "expected_ids"),
+    [
+        ("created_at", "asc", ("deployment-b", "deployment-c", "deployment-a", "deployment-d")),
+        ("created_at", "desc", ("deployment-a", "deployment-c", "deployment-b", "deployment-d")),
+        ("id", "asc", ("deployment-a", "deployment-b", "deployment-c", "deployment-d")),
+        ("id", "desc", ("deployment-d", "deployment-c", "deployment-b", "deployment-a")),
+    ],
+)
+def test_model_info_sort_agrees_across_replicas(field: str, direction: str, expected_ids: tuple[str, ...]) -> None:
+    def model(deployment_id: str, created_at: str | None) -> dict[str, object]:
+        return {"model_info": {"id": deployment_id, "created_at": created_at}}
+
+    first_replica: Final = [
+        model("deployment-c", "2026-01-01T00:00:00Z"),
+        model("deployment-d", None),
+        model("deployment-b", "2025-12-31T19:00:00-05:00"),
+        model("deployment-a", "2026-01-02T00:00:00Z"),
+    ]
+    second_replica: Final = list(reversed(first_replica))
+
+    def ids(rows: Sequence[Mapping[str, object]]) -> tuple[object, ...]:
+        return tuple(info.get("id") for row in rows if isinstance(info := row["model_info"], Mapping))
+
+    first_sorted: Final = proxy_server_module._sort_models(first_replica, field, direction)
+    second_sorted: Final = proxy_server_module._sort_models(second_replica, field, direction)
+    assert ids(first_sorted) == ids(second_sorted) == expected_ids
+
+
+@pytest.mark.parametrize("field", [None, "model_name"])
+def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field: str | None) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "shared", "model_info": {"id": "deployment-b"}},
+        {"model_name": "shared", "model_info": {"id": "deployment-a"}},
+    ]
+
+    assert proxy_server_module._sort_models(models, field) == models
 
 
 class TestSortModelsByDisplayName:
@@ -14706,7 +14909,7 @@ async def test_late_costs_for_many_tokens_without_windows_leave_the_cached_team_
     assert _charged_windows(enqueued) == [("team-1", "7d", pytest.approx(1.5))]
 
 
-def _mock_startup_prisma_client(health_check_error=None, connect_error=None):
+def _mock_startup_prisma_client(connect_error=None):
     client = MagicMock()
     client.connect = AsyncMock(side_effect=connect_error)
     client.disconnect = AsyncMock()
@@ -14716,7 +14919,6 @@ def _mock_startup_prisma_client(health_check_error=None, connect_error=None):
     client._set_spend_logs_row_count_in_proxy_state = AsyncMock()
     client.start_view_setup_task = MagicMock()
     client.start_db_health_watchdog_task = AsyncMock()
-    client.health_check = AsyncMock(side_effect=health_check_error)
 
     async def close_client() -> None:
         try:
@@ -14742,59 +14944,6 @@ async def _run_setup_prisma_client(mock_client):
 
 
 @pytest.mark.asyncio
-async def test_setup_prisma_client_retains_connected_client_when_startup_health_check_fails(
-    monkeypatch,
-):
-    """A transient failure of the startup ``SELECT 1`` must not discard a client
-    whose ``connect()`` already succeeded.
-
-    Discarding it assigns ``None`` to the module-level ``prisma_client`` for the
-    life of the process, so a database that came back a second later is never
-    used again until the proxy is restarted."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": True},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    result = await _run_setup_prisma_client(mock_client)
-
-    assert mock_client.connect.await_count == 1
-    assert mock_client.health_check.await_count == 1
-    assert result is mock_client
-
-
-@pytest.mark.asyncio
-async def test_setup_prisma_client_arms_health_watchdog_before_startup_health_check(
-    monkeypatch,
-):
-    """The health watchdog is the only thing that reconnects a dropped DB, so it
-    has to be armed before the startup health check can fail.
-
-    Armed after, the single failure it exists to recover from is exactly the one
-    that skips it, and recovery never happens."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": True},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    call_order = MagicMock()
-    call_order.attach_mock(mock_client.start_view_setup_task, "view_setup")
-    call_order.attach_mock(mock_client.start_db_health_watchdog_task, "watchdog")
-    call_order.attach_mock(mock_client.health_check, "health_check")
-
-    await _run_setup_prisma_client(mock_client)
-
-    assert mock_client.start_db_health_watchdog_task.await_count == 1
-    assert [call[0] for call in call_order.mock_calls] == ["view_setup", "watchdog", "health_check"]
-
-
-@pytest.mark.asyncio
 async def test_setup_prisma_client_hands_view_creation_to_the_held_task(monkeypatch):
     monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "True")
 
@@ -14816,26 +14965,6 @@ async def test_setup_prisma_client_hands_view_creation_to_the_held_task(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_setup_prisma_client_raises_when_db_unavailable_is_not_allowed(monkeypatch):
-    """Without ``allow_requests_on_db_unavailable`` a failed startup health check
-    must still hard-fail startup. Retaining the client is a fallback for
-    operators who opted into serving traffic without a database, never a way to
-    boot a proxy whose DB never answered."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": False},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    with pytest.raises(httpx.ReadTimeout):
-        await _run_setup_prisma_client(mock_client)
-    mock_client.stop_background_tasks.assert_awaited_once()
-    mock_client.disconnect.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_setup_prisma_client_returns_none_when_connect_itself_fails(monkeypatch):
     """Retaining only ever applies to a client that connected. If ``connect()``
     failed there is no usable client and no watchdog to recover it, so the caller
@@ -14852,22 +14981,20 @@ async def test_setup_prisma_client_returns_none_when_connect_itself_fails(monkey
 
     assert result is None
     assert mock_client.start_db_health_watchdog_task.await_count == 0
-    assert mock_client.health_check.await_count == 0
     mock_client.stop_background_tasks.assert_awaited_once()
     mock_client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_cancelling_prisma_setup_closes_the_client_before_publishing_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
     checking: Final = asyncio.Event()
     client: Final = _mock_startup_prisma_client()
 
-    async def health_check() -> None:
+    async def arm_watchdog() -> None:
         checking.set()
         await asyncio.Event().wait()
 
-    client.health_check = health_check
+    client.start_db_health_watchdog_task = arm_watchdog
     setup: Final = asyncio.create_task(_run_setup_prisma_client(client))
     try:
         await asyncio.wait_for(checking.wait(), timeout=2)
@@ -16161,7 +16288,7 @@ async def test_token_counter_loads_a_custom_tokenizer_off_the_event_loop(monkeyp
 
 async def test_token_counter_loads_a_custom_tokenizer_once_per_identifier_revision_and_token(monkeypatch):
     from litellm import Router
-    from litellm.rust_bridge._native import Tokenizer
+    from litellm.rust_bridge._rust import Tokenizer
     from litellm.types.router import DeploymentTypedDict
 
     claude_tokenizer: Final[Tokenizer] = litellm.utils.select_tokenizer("claude-fable-5")["tokenizer"]
@@ -16607,6 +16734,7 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
 
 
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from pydantic import ValidationError
 
     from litellm.constants import SPEND_CAPTURE_RATE_CHECK_JOB_ID
@@ -16651,6 +16779,7 @@ def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -16690,6 +16819,7 @@ async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(m
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is_removed(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -16723,6 +16853,53 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
     assert prometheus.set_spend_capture_rate.call_args_list == [
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reconciliation_flag_is_turned_off(
+    monkeypatch,
+):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    scheduler = MagicMock()
+    general_settings: dict[str, object] = {"spend_capture_rate_check": {}}
+    prometheus = MagicMock(spec=PrometheusLogger)
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [prometheus]
+    )
+    scheduled_checks = []
+
+    async def fake_scheduled_check(prisma_client, settings, *, pod_lock_manager, alert, publish):
+        scheduled_checks.append(settings)
+        publish("openai", 0.97)
+        return ()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.run_scheduled_spend_capture_rate_check", fake_scheduled_check)
+    ProxyStartupEvent._initialize_spend_capture_rate_check_job(
+        scheduler=scheduler,
+        proxy_logging_obj=MagicMock(),
+        prisma_client=MagicMock(),
+        read_general_settings=lambda: general_settings,
+    )
+    check = scheduler.add_job.call_args.args[0]
+
+    await check()
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION")
+    await check()
+
+    assert len(scheduled_checks) == 1
+    assert prometheus.set_spend_capture_rate.call_args_list == [
+        call(api_provider="openai", capture_rate=0.97),
+        call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
     ]
 
 

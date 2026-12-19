@@ -303,11 +303,13 @@ model LiteLLM_AgentIdentity {
   tenant_id String
   client_id String
   service_principal_id String?
+  workload_principal_id String?
   required_roles String[] @default([])
   required_scopes String[] @default(["user_impersonation"])
   revision String @default(uuid())
   last_authenticated_at DateTime?
   @@unique([provider, tenant_id, client_id])
+  @@unique([provider, tenant_id, workload_principal_id], map: "LiteLLM_AgentIdentity_provider_tenant_workload_principal_key")
   @@unique([issuer, service_principal_id])
 }
 
@@ -497,6 +499,8 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    lens_self_opted_out Boolean @default(false) @ignore
+    lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?
@@ -551,6 +555,8 @@ model LiteLLM_ObjectPermissionTable {
   mcp_toolsets          String[]       @default([]) // Toolset IDs granted to this key/team/user
   search_tools          String[]       @default([]) // search_tool_name values this key/team/user may call
   mcp_tool_search_enabled Boolean?
+  mcp_tool_search_ranking String?
+  mcp_tool_search_embedding_model String?
   mcp_auth_profiles     Json?          @ignore
   skills                String[]       @default([]) // Claude Code plugin names granted to this key/team beyond the public (enabled) set
   apps                  String[]       @default([])
@@ -617,6 +623,7 @@ model LiteLLM_MCPServerTable {
   oauth_passthrough Boolean @default(false)
   dcr_bridge Boolean?
   per_server_oauth_discovery Boolean @default(false)
+  forward_client_meta Boolean @default(false)
   is_byok               Boolean  @default(false)
   byok_description      String[] @default([])
   byok_api_key_help_url String?
@@ -1113,6 +1120,16 @@ model LiteLLM_DailyUserSpend {
   @@index([endpoint])
 }
 
+model LiteLLM_ProviderDailyBilledSpend {
+  provider     String
+  date         String
+  billed_spend Float
+  scope        String
+  fetched_at   DateTime @default(now())
+
+  @@id([provider, date])
+}
+
 // Key-free daily rollup of LiteLLM_DailyUserSpend, read by the global usage view
 model LiteLLM_DailyGlobalSpend {
   id                  String   @id @default(uuid())
@@ -1401,6 +1418,15 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
+  newest_migration              String?
+  newest_migration_stable_since DateTime?
+}
+
+// Destructive migrations that have run on this database. A destructive migration is a SQL file
+// the proxy applies after every live worker has shipped the same newest migration for an hour.
+model LiteLLM_DestructiveMigration {
+  migration_name String   @id
+  applied_at     DateTime @default(now())
 }
 
 // Track the status of cron jobs running. Only allow one pod to run the job at a time

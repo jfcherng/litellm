@@ -58,7 +58,7 @@ from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_TOOL_LISTING_TIMEOUT,
 )
-from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_logging_enabled
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -1349,6 +1349,16 @@ async def find_mcp_proxy_tool(
             lookup.cancel()
 
 
+async def _log_tool_listing_success(
+    logging_obj: LiteLLMLoggingObj, tools: Sequence[object], start_time: datetime, end_time: datetime
+) -> None:
+    await logging_obj.async_success_handler(
+        result=[tool.model_dump(mode="json") if isinstance(tool, MCPTool) else tool for tool in tools],
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+
 @catalog_operation(lambda: global_mcp_server_manager)
 async def _get_tools_from_mcp_servers(
     user_api_key_auth: UserAPIKeyAuth | None,
@@ -1562,18 +1572,9 @@ async def _get_tools_from_mcp_servers(
 
             end_time: Final = datetime.now()
             try:
-                await litellm_logging_obj.async_success_handler(
-                    result=[tool.model_dump(mode="json") if isinstance(tool, MCPTool) else tool for tool in all_tools],
-                    start_time=list_tools_start_time,
-                    end_time=end_time,
-                )
-            except Exception as log_exc:
-                # list_tools responses must not be dropped due to non-blocking
-                # observability/serialization failures.
-                verbose_logger.warning(
-                    "MCP list_tools success logging failed (continuing): %s",
-                    log_exc,
-                )
+                await _log_tool_listing_success(litellm_logging_obj, all_tools, list_tools_start_time, end_time)
+            except Exception as log_exc:  # noqa: BLE001  # logging failure must not discard the listing
+                verbose_logger.warning("MCP list_tools success logging failed (continuing): %s", log_exc)
 
         verbose_logger.info("Successfully fetched %s tools total from all MCP servers", len(all_tools))
 
@@ -3072,7 +3073,7 @@ async def log_mcp_sdk_rejection(
     logging_obj.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # untyped legacy signature
         litellm_params={
             "metadata": metadata,
-            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(enabled=lens_logging_enabled(user_api_key_auth)),
+            LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_auth),
         },
         optional_params={},
         user=user_api_key_auth.user_id,

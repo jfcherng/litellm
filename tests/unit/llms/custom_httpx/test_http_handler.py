@@ -382,7 +382,7 @@ def test_fips_mode_drops_rsa_key_exchange_and_tls_1_2_chacha20_from_the_outbound
 ) -> None:
     from litellm.constants import DEFAULT_SSL_CIPHERS
     from litellm.llms.custom_httpx.http_handler import _ssl_context_cache
-    from litellm.proxy.common_utils.fips import enforce_fips_mode
+    from tests.unit.proxy.conftest import start_as_fips_build
 
     _use_ssl_security_level(monkeypatch, ssl_security_level)
     configured: Final = ssl.create_default_context()
@@ -392,12 +392,12 @@ def test_fips_mode_drops_rsa_key_exchange_and_tls_1_2_chacha20_from_the_outbound
     held: Final = get_ssl_configuration()
     standard: Final = _offered_ciphers(held)
     _fake_fips_openssl(monkeypatch)
-    enforce_fips_mode({"fips_mode": True})
+    start_as_fips_build(monkeypatch, True)
     try:
         held_in_fips: Final = _offered_ciphers(held)
         new_in_fips: Final = _offered_ciphers(get_ssl_configuration(http2=True))
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     held_after_fips: Final = _offered_ciphers(held)
     _ssl_context_cache.clear()
 
@@ -415,7 +415,8 @@ def test_fips_mode_offers_only_tls_1_3_when_the_cipher_list_has_only_excluded_tl
     excluded_suites: str,
 ) -> None:
     from litellm.llms.custom_httpx.http_handler import _ssl_context_cache
-    from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_active
+    from litellm.proxy.common_utils.fips import fips_mode_active
+    from tests.unit.proxy.conftest import start_as_fips_build
 
     excluded: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     try:
@@ -430,14 +431,14 @@ def test_fips_mode_offers_only_tls_1_3_when_the_cipher_list_has_only_excluded_tl
     assert isinstance(held, ssl.SSLContext)
     _fake_fips_openssl(monkeypatch)
     caplog.set_level(logging.WARNING, logger="LiteLLM")
-    enforce_fips_mode({"fips_mode": True})
+    start_as_fips_build(monkeypatch, True)
     try:
         started_in_fips: Final = fips_mode_active()
         new: Final = get_ssl_configuration(http2=True)
         assert isinstance(new, ssl.SSLContext)
         in_fips: Final = (held.minimum_version, new.minimum_version)
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     after_fips: Final = held.minimum_version
     _ssl_context_cache.clear()
 
@@ -846,21 +847,21 @@ class TestDefaultCachedClientTimeoutHonorsRequestTimeout:
     def test_default_when_request_timeout_unset(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.llms.custom_httpx.http_handler import (
             _DEFAULT_TIMEOUT,
-            _default_cached_client_timeout,
+            default_cached_client_timeout,
         )
 
         monkeypatch.setattr(litellm, "request_timeout", litellm.constants.DEFAULT_REQUEST_TIMEOUT_SECONDS)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
-        assert _default_cached_client_timeout() is _DEFAULT_TIMEOUT
+        assert default_cached_client_timeout() is _DEFAULT_TIMEOUT
 
     def test_uses_explicit_request_timeout(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.llms.custom_httpx.http_handler import (
-            _default_cached_client_timeout,
+            default_cached_client_timeout,
         )
 
         monkeypatch.setattr(litellm, "request_timeout", 300)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
-        resolved = _default_cached_client_timeout()
+        resolved: Final = default_cached_client_timeout()
         assert resolved.read == 300.0
         assert resolved.connect == 5.0
 
