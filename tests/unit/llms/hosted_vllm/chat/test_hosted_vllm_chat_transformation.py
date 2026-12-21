@@ -770,3 +770,93 @@ def test_hosted_vllm_tools_are_rewritten_without_touching_the_callers_tool() -> 
         }
     ]
     assert tools == tools_before
+
+
+def test_hosted_vllm_tools_nested_schema_keys_are_stripped_on_a_copy_and_custom_tools_convert() -> None:
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "nested",
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "inner": {
+                            "type": "object",
+                            "strict": False,
+                            "additionalProperties": False,
+                            "properties": {"value": {"type": "string", "strict": True}},
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "type": "custom",
+            "custom": {
+                "name": "custom_echo",
+                "description": "Echo input",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"input": {"type": "string", "strict": True}},
+                    "required": ["input"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "keeps_mapping_additional_properties",
+                "parameters": {"type": "object", "additionalProperties": {"type": "string"}, "strict": False},
+            },
+        },
+    ]
+    tools_before: Final = copy.deepcopy(tools)
+
+    optional_params: Final = HostedVLLMChatConfig().map_openai_params(
+        non_default_params={"tools": tools}, optional_params={}, model="hosted_vllm/test", drop_params=False
+    )
+
+    assert tools == tools_before
+    assert optional_params["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "nested",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "inner": {
+                            "type": "object",
+                            "properties": {"value": {"type": "string"}},
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "custom_echo",
+                "description": "Echo input",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"input": {"type": "string"}},
+                    "required": ["input"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "keeps_mapping_additional_properties",
+                "parameters": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+        },
+    ]
+    # The returned tools are an independent copy, not an alias of the caller's schema.
+    optional_params["tools"][0]["function"]["parameters"]["properties"]["inner"]["type"] = "mutated"
+    assert tools == tools_before

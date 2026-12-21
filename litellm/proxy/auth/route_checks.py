@@ -1,5 +1,6 @@
 import re
 from collections.abc import Collection, Iterable, Mapping
+from functools import lru_cache
 from typing import Final, cast
 
 from fastapi import HTTPException, Request, status
@@ -128,6 +129,78 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
+
+
+@lru_cache(maxsize=512)
+def _compiled_route_pattern(pattern: str) -> re.Pattern[str]:
+    def _placeholder_to_regex(match: re.Match[str]) -> str:
+        placeholder: Final = match.group(0).strip("{}")
+        if not placeholder.endswith(":path"):
+            return r"[^/]+"
+        # A ":path" placeholder takes whatever the router's own path
+        # converter takes, slashes and colons alike, so an id spelled with
+        # either (or both) still matches the template it was mounted under.
+        #
+        # Before a ":" literal of the template's own (the Google routes end
+        # in ":generateContent" and friends) the value may also be empty,
+        # since those routes then take the model from the body. The "$"
+        # anchor below keeps that suffix from matching a different verb.
+        #
+        # "[\s\S]" rather than ".", because "." stops at a newline and the
+        # path converter does not: a %0A anywhere in the value would leave
+        # the route unmatched here while still reaching the handler, which
+        # turns this gate into a bypass for the lists built on it.
+        return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
+
+    expanded = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
+    # Anchor the pattern to match the entire string
+    return re.compile(f"^{expanded}$")
+
+
+def _route_matches_pattern_uncached(route: str, pattern: str) -> bool:
+    return _compiled_route_pattern(pattern).match(route) is not None
+
+
+@lru_cache(maxsize=1024)
+def _route_matches_pattern_cached(route: str, pattern: str) -> bool:
+    return _route_matches_pattern_uncached(route, pattern)
+
+
+def _check_route_access_uncached(route: str, allowed_routes: Collection[str]) -> bool:
+    #########################################################
+    # exact match route is in allowed_routes
+    #########################################################
+    if route in allowed_routes:
+        return True
+
+    #########################################################
+    # wildcard match route is in allowed_routes
+    # e.g calling /anthropic/v1/messages is allowed if allowed_routes has /anthropic/*
+    #########################################################
+    if any(
+        RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
+        for allowed_route in allowed_routes
+        if RouteChecks.is_wildcard_pattern(pattern=allowed_route)
+    ):
+        return True
+
+    #########################################################
+    # pattern match route is in allowed_routes
+    # pattern: "/threads/{thread_id}"
+    # route: "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
+    # returns: True
+    #########################################################
+    if any(  # Check pattern match
+        RouteChecks._route_matches_pattern(route=route, pattern=allowed_route) for allowed_route in allowed_routes
+    ):
+        return True
+
+    return False
+
+
+@lru_cache(maxsize=512)
+def _check_route_access_cached(route: str, allowed_routes: tuple[str, ...]) -> bool:
+    return _check_route_access_uncached(route, allowed_routes)
 
 
 class RouteChecks:
@@ -666,32 +739,9 @@ class RouteChecks:
         # Ensure route is a string before attempting regex matching
         if not isinstance(route, str):
             return False
-
-        def _placeholder_to_regex(match: re.Match[str]) -> str:
-            placeholder: Final = match.group(0).strip("{}")
-            if not placeholder.endswith(":path"):
-                return r"[^/]+"
-            # A ":path" placeholder takes whatever the router's own path
-            # converter takes, slashes and colons alike, so an id spelled with
-            # either (or both) still matches the template it was mounted under.
-            #
-            # Before a ":" literal of the template's own (the Google routes end
-            # in ":generateContent" and friends) the value may also be empty,
-            # since those routes then take the model from the body. The "$"
-            # anchor below keeps that suffix from matching a different verb.
-            #
-            # "[\s\S]" rather than ".", because "." stops at a newline and the
-            # path converter does not: a %0A anywhere in the value would leave
-            # the route unmatched here while still reaching the handler, which
-            # turns this gate into a bypass for the lists built on it.
-            return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
-
-        pattern = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
-        # Anchor the pattern to match the entire string
-        pattern = f"^{pattern}$"
-        if re.match(pattern, route):
-            return True
-        return False
+        if isinstance(pattern, str):
+            return _route_matches_pattern_cached(route, pattern)
+        return _route_matches_pattern_uncached(route, pattern)
 
     @staticmethod
     def is_wildcard_pattern(pattern: str) -> bool:
@@ -724,35 +774,17 @@ class RouteChecks:
         Returns:
             bool: True if route is allowed, False otherwise
         """
-        #########################################################
-        # exact match route is in allowed_routes
-        #########################################################
-        if route in allowed_routes:
-            return True
-
-        #########################################################
-        # wildcard match route is in allowed_routes
-        # e.g calling /anthropic/v1/messages is allowed if allowed_routes has /anthropic/*
-        #########################################################
-        if any(
-            RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
-            for allowed_route in allowed_routes
-            if RouteChecks.is_wildcard_pattern(pattern=allowed_route)
+        if (
+            isinstance(route, str)
+            and isinstance(allowed_routes, (tuple, frozenset, list, set))
+            and len(allowed_routes) <= 128
         ):
-            return True
-
-        #########################################################
-        # pattern match route is in allowed_routes
-        # pattern: "/threads/{thread_id}"
-        # route: "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
-        # returns: True
-        #########################################################
-        if any(  # Check pattern match
-            RouteChecks._route_matches_pattern(route=route, pattern=allowed_route) for allowed_route in allowed_routes
-        ):
-            return True
-
-        return False
+            try:
+                routes_key: Final = allowed_routes if type(allowed_routes) is tuple else tuple(allowed_routes)
+                return _check_route_access_cached(route, routes_key)
+            except TypeError:
+                pass  # unhashable entries: fall back to the uncached walk
+        return _check_route_access_uncached(route, allowed_routes)
 
     @staticmethod
     def get_request_method(request: Request | None) -> str | None:

@@ -23,6 +23,7 @@ from litellm.cost.shared.duration import (
 from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
+from litellm.cost.shared.model_info import cached_model_info_for_cost
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
@@ -32,7 +33,19 @@ from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.types.vector_stores import VectorStoreSearchResponse
-from litellm.utils import CallTypes, CostPerToken, cached_model_info_for_call
+from litellm.utils import CallTypes, CostPerToken
+
+
+def _per_second_model_info(
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None,
+    api_key: str | None,
+) -> object | None:
+    try:
+        return cached_model_info_for_cost(model, custom_llm_provider, api_base, api_key)
+    except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
+        return None
 
 
 def cost_per_token(
@@ -103,17 +116,21 @@ def cost_per_token(
     # its slices return new mocks, which would spin the dedup loop forever.
     model_is_str: Final = isinstance(model, str)
 
-    ## RECONSTRUCT USAGE BLOCK ##
-    if usage_object is not None:
-        usage_block = usage_object
-    else:
-        usage_block = Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-        )
+    ## RECONSTRUCT USAGE BLOCK (lazily, only when a pricing branch actually reads it) ##
+    _lazy_usage_block: list[Usage | None] = [usage_object]
+
+    def _usage_block() -> Usage:
+        block = _lazy_usage_block[0]
+        if block is None:
+            block = Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+                cache_creation_input_tokens=cache_creation_input_tokens,
+                cache_read_input_tokens=cache_read_input_tokens,
+            )
+            _lazy_usage_block[0] = block
+        return block
 
     ## CUSTOM PRICING ##
     # Normalize cache token counts across providers:
@@ -198,11 +215,11 @@ def cost_per_token(
             from litellm.cost.chat.providers.anthropic import cost_per_token as anthropic_cost_per_token
 
             return anthropic_cost_per_token(
-                model=model, usage=usage_block, service_tier=service_tier, model_info=requested_model_info_override
+                model=model, usage=_usage_block(), service_tier=service_tier, model_info=requested_model_info_override
             )
         return generic_cost_per_token(
             model=model,
-            usage=usage_block,
+            usage=_usage_block(),
             custom_llm_provider=custom_llm_provider or "",
             service_tier=service_tier,
             data_residency=data_residency,
@@ -267,7 +284,7 @@ def cost_per_token(
 
     if is_decisions_call_type(call_type):
         decision_cost: Final = decisions_cost(
-            model, custom_llm_provider, usage_block, api_base, api_key, service_tier, data_residency
+            model, custom_llm_provider, _usage_block(), api_base, api_key, service_tier, data_residency
         )
         if decision_cost is not None:
             return decision_cost
@@ -276,7 +293,7 @@ def cost_per_token(
             model=model,
             model_without_prefix=model_without_prefix,
             custom_llm_provider=custom_llm_provider,
-            usage_block=usage_block,
+            usage_block=_usage_block(),
             prompt_characters=prompt_characters,
             completion_characters=completion_characters,
             service_tier=service_tier,
@@ -309,7 +326,7 @@ def cost_per_token(
         or call_type == CallTypes.retrieve_batch
     ):
         return batch_cost_calculator(
-            usage=usage_block,
+            usage=_usage_block(),
             model=model,
             custom_llm_provider=custom_llm_provider,
             data_residency=data_residency,
@@ -320,7 +337,7 @@ def cost_per_token(
             model=model,
             model_without_prefix=model_without_prefix,
             custom_llm_provider=custom_llm_provider,
-            usage_block=usage_block,
+            usage_block=_usage_block(),
             service_tier=service_tier,
             data_residency=data_residency,
             response=response,
@@ -335,15 +352,16 @@ def cost_per_token(
             search_response=response if isinstance(response, SearchResponse) else None,
         )
     elif (
-        per_second_cost := _per_second_pricing_cost(
-            model=model,
-            custom_llm_provider=custom_llm_provider,
-            response_time_ms=response_time_ms,
-            audio_seconds=audio_transcription_file_duration,
-            api_base=api_base,
-            api_key=api_key,
+        (per_second_model_info := _per_second_model_info(model, custom_llm_provider, api_base, api_key)) is not None
+        and (
+            per_second_cost := _per_second_pricing_cost_from_info(
+                per_second_model_info,
+                response_time_ms,
+                audio_transcription_file_duration,
+            )
         )
-    ) is not None:
+        is not None
+    ):
         return per_second_cost
     elif custom_llm_provider == "vertex_ai":
         from litellm.cost.chat.providers.vertex_ai import cost_per_character as google_cost_per_character
@@ -361,7 +379,7 @@ def cost_per_token(
                 custom_llm_provider=custom_llm_provider,
                 prompt_characters=prompt_characters,
                 completion_characters=completion_characters,
-                usage=usage_block,
+                usage=_usage_block(),
                 service_tier=service_tier,
                 vertex_location=vertex_location,
             )
@@ -369,99 +387,103 @@ def cost_per_token(
             return google_cost_per_token(
                 model=model_without_prefix,
                 custom_llm_provider=custom_llm_provider,
-                usage=usage_block,
+                usage=_usage_block(),
                 service_tier=service_tier,
                 vertex_location=vertex_location,
             )
     elif custom_llm_provider == "anthropic":
         from litellm.cost.chat.providers.anthropic import cost_per_token as anthropic_cost_per_token
 
-        return anthropic_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+        return anthropic_cost_per_token(model=model, usage=_usage_block(), service_tier=service_tier)
     elif custom_llm_provider == "bedrock":
         resolved_bedrock_info: Final = bedrock_model_info or _bedrock_pricing_info(model, None, "bedrock", False)
         if resolved_bedrock_info is not None:
             return generic_cost_per_token(
                 model=model,
-                usage=usage_block,
+                usage=_usage_block(),
                 custom_llm_provider="bedrock",
                 service_tier=service_tier,
                 model_info=resolved_bedrock_info,
             )
         from litellm.cost.chat.providers.bedrock import cost_per_token as bedrock_cost_per_token
 
-        return bedrock_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+        return bedrock_cost_per_token(model=model, usage=_usage_block(), service_tier=service_tier)
     elif custom_llm_provider == "openai":
         from litellm.cost.chat.providers.openai import cost_per_token as openai_cost_per_token
 
         return openai_cost_per_token(
             model=model,
-            usage=usage_block,
+            usage=_usage_block(),
             service_tier=service_tier,
             data_residency=data_residency,
         )
     elif custom_llm_provider == "databricks":
         from litellm.cost.chat.providers.databricks import cost_per_token as databricks_cost_per_token
 
-        return databricks_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+        return databricks_cost_per_token(model=model, usage=_usage_block(), service_tier=service_tier)
     elif custom_llm_provider == "fireworks_ai":
         from litellm.cost.chat.providers.fireworks_ai import cost_per_token as fireworks_ai_cost_per_token
 
-        return fireworks_ai_cost_per_token(model=model, usage=usage_block)
+        return fireworks_ai_cost_per_token(model=model, usage=_usage_block())
     elif custom_llm_provider == "azure":
         from litellm.cost.chat.providers.azure import cost_per_token as azure_openai_cost_per_token
 
         return azure_openai_cost_per_token(
             model=model,
-            usage=usage_block,
+            usage=_usage_block(),
             response_time_ms=response_time_ms,
             service_tier=service_tier,
         )
     elif custom_llm_provider == "gemini":
         from litellm.cost.chat.providers.gemini import cost_per_token as gemini_cost_per_token
 
-        return gemini_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+        return gemini_cost_per_token(model=model, usage=_usage_block(), service_tier=service_tier)
     elif custom_llm_provider == "deepseek":
         from litellm.cost.chat.providers.deepseek import cost_per_token as deepseek_cost_per_token
 
-        return deepseek_cost_per_token(model=model, usage=usage_block)
+        return deepseek_cost_per_token(model=model, usage=_usage_block())
     elif custom_llm_provider == "tencent":
         from litellm.cost.chat.providers.tencent import cost_per_token as tencent_cost_per_token
 
-        return tencent_cost_per_token(model=model, usage=usage_block)
+        return tencent_cost_per_token(model=model, usage=_usage_block())
     elif custom_llm_provider == "perplexity":
         from litellm.cost.chat.providers.perplexity import cost_per_token as perplexity_cost_per_token
 
-        return perplexity_cost_per_token(model=model, usage=usage_block)
+        return perplexity_cost_per_token(model=model, usage=_usage_block())
     elif custom_llm_provider == "xai":
         from litellm.cost.chat.providers.xai import cost_per_token as xai_cost_per_token
 
-        return xai_cost_per_token(model=model, usage=usage_block)
+        return xai_cost_per_token(model=model, usage=_usage_block())
     elif custom_llm_provider == "lemonade":
         from litellm.cost.chat.providers.lemonade import cost_per_token as lemonade_cost_per_token
 
-        return lemonade_cost_per_token(model=model, usage=usage_block)
+        return lemonade_cost_per_token(model=model, usage=_usage_block())
     elif custom_llm_provider in ("dashscope", "qwencloud", "qwen_ai_platform"):
         from litellm.cost.chat.providers.dashscope import (
             cost_per_token as dashscope_cost_per_token,
         )
 
-        return dashscope_cost_per_token(model=model, usage=usage_block, custom_llm_provider=custom_llm_provider)
+        return dashscope_cost_per_token(model=model, usage=_usage_block(), custom_llm_provider=custom_llm_provider)
     elif custom_llm_provider == "azure_ai":
         from litellm.cost.chat.providers.azure_ai import cost_per_token as azure_ai_cost_per_token
 
         return azure_ai_cost_per_token(
             model=model,
-            usage=usage_block,
+            usage=_usage_block(),
             response_time_ms=response_time_ms,
             request_model=request_model,
             service_tier=service_tier,
         )
     else:
-        model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
+        model_info: Final = (
+            per_second_model_info
+            if per_second_model_info is not None
+            else cached_model_info_for_cost(model, custom_llm_provider, api_base, api_key)
+        )
         if _has_token_or_tiered_pricing(model_info):
             return generic_cost_per_token(
                 model=model,
-                usage=usage_block,
+                usage=_usage_block(),
                 custom_llm_provider=custom_llm_provider,
                 service_tier=service_tier,
                 data_residency=data_residency,

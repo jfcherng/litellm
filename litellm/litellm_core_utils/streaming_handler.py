@@ -32,6 +32,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict
 
 import litellm
+from litellm import constants as _litellm_constants
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
@@ -56,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     has_attributes,
     json_contains,
+    preserve_upstream_non_openai_attributes,
     provider_reported_usage_cost,
     require_attributes,
     stamp_litellm_bill_on_usage,
@@ -74,7 +76,12 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import (
+    PARSED_CHUNK_PRIVATE_KEY,
+    PARSED_PLAIN_DELTA_MARKER,
+    UpstreamAbortError,
+    upstream_abort_error,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
@@ -244,6 +251,58 @@ def _keep_single_upstream_choice_extras(
 
 
 _NO_UPSTREAM_CHOICE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_EMPTY_FROZENSET: Final[frozenset[str]] = frozenset()
+_MODEL_RESPONSE_STREAM_EXPECTED_KEYS: Final[frozenset[str]] = frozenset(ModelResponseStream.model_fields) | frozenset(
+    {"usage"}
+)
+
+
+def _needs_preserve_upstream_attributes(original_chunk: object) -> bool:
+    if type(original_chunk) is ModelResponseStream:
+        extras = original_chunk.__pydantic_extra__
+        return bool(extras) and any(key not in _MODEL_RESPONSE_STREAM_EXPECTED_KEYS for key in extras)
+    return True
+
+
+def _chunk_hidden_params(chunk: object) -> object | None:
+    if type(chunk) is ModelResponseStream:
+        private = chunk.__pydantic_private__
+        if private is not None:
+            hidden = private.get(HIDDEN_PARAMS_ATTR)
+            if isinstance(hidden, dict):
+                return hidden
+    return get_hidden_params(chunk)
+_AZURE_LLM_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {LlmProviders.AZURE.value, LlmProviders.AZURE_AI.value}
+)
+_PLAIN_STREAM_SKIP_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {
+        "replicate",
+        "predibase",
+        "vllm",
+        "aleph_alpha",
+        "nlp_cloud",
+        "vertex_ai",
+        "petals",
+        "triton",
+        "text-completion-openai",
+        "text-completion-codestral",
+        "azure_text",
+        "cached_response",
+        "sagemaker",
+        *_AZURE_LLM_PROVIDERS,
+    }
+)
+_PLAIN_STREAM_CHUNK_FIELDS_SET: Final = (
+    "id",
+    "created",
+    "model",
+    "object",
+    "system_fingerprint",
+    "choices",
+    "provider_specific_fields",
+    "citations",
+)
 _CLOSING_CHOICE_INDEX: Final = 0
 _CLOSING_ONLY_FINISH_FIELDS: Final = frozenset(STREAM_FINISH_CHOICE_FIELDS) - frozenset(VLLM_FINISH_CHOICE_FIELDS)
 _NO_CHOICE_FIELDS_BY_INDEX: Final[Mapping[int, Mapping[str, object]]] = MappingProxyType({})
@@ -271,11 +330,27 @@ def _provider_finish_reasons(evidence: object) -> Mapping[int, str]:
 
 
 def _finish_reasons_by_index(upstream_chunk: object) -> Mapping[int, str]:
-    hidden_params: Final = get_hidden_params(upstream_chunk)
-    if hidden_params is not None and hidden_params.get("is_finished") is False:
+    hidden_params: object | None = _chunk_hidden_params(upstream_chunk)
+    if isinstance(hidden_params, Mapping) and hidden_params.get("is_finished") is False:
         return _provider_finish_reasons(hidden_params.get(PROVIDER_FINISH_REASONS_HIDDEN_PARAM))
-    choices: Final[object] = getattr(upstream_chunk, "choices", None)
-    return MappingProxyType(dict(filter(None, map(_indexed_finish_reason, object_items(choices)))))
+    choices: Final[object] = upstream_chunk.choices if type(upstream_chunk) is ChatCompletionChunk else getattr(upstream_chunk, "choices", None)
+    if not choices:
+        return _NO_FINISH_REASONS_BY_INDEX
+    if type(choices) is list and len(choices) == 1:
+        choice = choices[0]
+        reason = _choice_field(choice, "finish_reason")
+        if not reason:
+            return _NO_FINISH_REASONS_BY_INDEX
+        index = _choice_field(choice, "index")
+        if isinstance(index, int) and isinstance(reason, str):
+            return MappingProxyType({index: reason})
+        return _NO_FINISH_REASONS_BY_INDEX
+    reasons: dict[int, str] = {}
+    for choice in object_items(choices):
+        parsed: Final = _indexed_finish_reason(choice)
+        if parsed is not None:
+            reasons[parsed[0]] = parsed[1]
+    return MappingProxyType(reasons) if reasons else _NO_FINISH_REASONS_BY_INDEX
 
 
 def _upstream_first_choice(upstream_chunk: object) -> BaseModel | None:
@@ -320,13 +395,20 @@ def _delta_choice_index(completion_fields: Mapping[str, object], response_fields
 
 
 def _non_null_upstream_choice_fields(upstream_chunk: object, fields: Sequence[str]) -> Mapping[str, object]:
-    first_choice: Final = _upstream_first_choice(upstream_chunk)
-    upstream_extras: Final = first_choice.model_extra if first_choice is not None else None
+    if type(upstream_chunk) is ChatCompletionChunk or type(upstream_chunk) is ModelResponseStream:
+        chunk_choices = upstream_chunk.choices
+        first_choice: BaseModel | None = chunk_choices[0] if chunk_choices else None
+    else:
+        first_choice = _upstream_first_choice(upstream_chunk)
+    upstream_extras: Final = first_choice.__pydantic_extra__ if first_choice is not None else None
     if not upstream_extras:
         return _NO_UPSTREAM_CHOICE_FIELDS
-    return MappingProxyType(
-        {field: upstream_extras[field] for field in fields if upstream_extras.get(field) is not None}
-    )
+    non_null_fields = {
+        field: upstream_extras[field] for field in fields if upstream_extras.get(field) is not None
+    }
+    if not non_null_fields:
+        return _NO_UPSTREAM_CHOICE_FIELDS
+    return MappingProxyType(non_null_fields)
 
 
 def _apply_choice_fields(choice: StreamingChoices, fields: Mapping[str, object]) -> None:
@@ -366,6 +448,46 @@ def _holds_only_scalars(fields: Iterable[tuple[str, object]]) -> bool:
     return all(value is None or isinstance(value, (str, int, float, bool)) for _, value in fields)
 
 
+def _holds_only_scalars_in_model(model: BaseModel) -> bool:
+    for value in vars(model).values():
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            return False
+    extras = model.__pydantic_extra__
+    if extras:
+        for value in extras.values():
+            if value is not None and not isinstance(value, (str, int, float, bool)):
+                return False
+    return True
+
+
+def _choice_delta(choice: object) -> object:
+    if type(choice) is StreamingChoices:
+        extras = choice.__pydantic_extra__
+        if extras is not None:
+            delta = extras.get("delta")
+            if delta is not None:
+                return delta
+    return getattr(choice, "delta", None)
+
+
+def _choice_field(choice: object, name: str, default: object = None) -> object:
+    if type(choice) is StreamingChoices:
+        extras = choice.__pydantic_extra__
+        if extras is not None:
+            return extras.get(name, default)
+    return getattr(choice, name, default)
+
+
+def _delta_content(delta: object) -> object:
+    if type(delta) is Delta:
+        extra = delta.__pydantic_extra__
+        return extra.get("content") if extra is not None else None
+    return getattr(delta, "content", None)
+
+
+_UNSET_COMPLETE_RESPONSE: Final = object()
+
+
 class _KeywordFields(TypedDict, total=False, extra_items=object):
     pass
 
@@ -380,7 +502,11 @@ def _delta_from_upstream(upstream_delta: "BaseModel | _UpstreamDeltaLike | None"
     if not isinstance(upstream_delta, BaseModel):
         return None
     try:
-        return Delta(**_keyword_fields(dict(iter(upstream_delta))))
+        if type(upstream_delta) is Delta:
+            extras = upstream_delta.__pydantic_extra__
+            delta_args = {**upstream_delta.__dict__, **extras} if extras else dict(upstream_delta.__dict__)
+            return Delta(**delta_args)
+        return Delta(**dict(iter(upstream_delta)))
     except Exception:
         return None
 
@@ -547,34 +673,44 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _provider_response_model(chunk: object) -> str | None:
-    mapping: Final = as_str_mapping(chunk)
-    model: Final[object] = mapping.get("model") if mapping is not None else getattr(chunk, "model", None)
+    if isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)):
+        model: Final[object] = chunk.model
+    else:
+        mapping: Final = as_str_mapping(chunk)
+        model = mapping.get("model") if mapping is not None else getattr(chunk, "model", None)
     return model if isinstance(model, str) and model else None
+
+
+_PARSED_PROVIDER_HIDDEN_KEYS: Final = frozenset(_ParsedChunkHiddenParams.model_fields)
+_EMPTY_PARSED_PROVIDER_HIDDEN: Final = _ParsedChunkHiddenParams()
 
 
 def _parsed_provider_hidden_params(hidden: object) -> _ParsedChunkHiddenParams | None:
     if not isinstance(hidden, dict):
         return None
+    if not any(key in hidden for key in _PARSED_PROVIDER_HIDDEN_KEYS):
+        return _EMPTY_PARSED_PROVIDER_HIDDEN
     try:
         return _ParsedChunkHiddenParams.model_validate(hidden)
     except ValidationError:
         return None
 
 
-def _provider_upstream_provider(chunk: object) -> str | None:
-    parsed: Final = _parsed_provider_hidden_params(get_hidden_params(chunk))
+def _upstream_provider_from_parsed(parsed: _ParsedChunkHiddenParams | None) -> str | None:
     if parsed is None or not parsed.upstream_provider:
         return None
     return parsed.upstream_provider
 
 
-def _provider_hidden_params(
-    chunk: object,
+def _provider_upstream_provider(chunk: object) -> str | None:
+    return _upstream_provider_from_parsed(_parsed_provider_hidden_params(get_hidden_params(chunk)))
+
+
+def _provider_hidden_params_from_parsed(
+    parsed: _ParsedChunkHiddenParams | None,
     provider_response_model: str | None,
     upstream_provider: str | None,
 ) -> Mapping[str, object] | None:
-    hidden: Final = get_hidden_params(chunk)
-    parsed: Final = _parsed_provider_hidden_params(hidden)
     provider_specific_fields: Final[object | None] = (
         dict(parsed.provider_specific_fields) if parsed is not None and parsed.provider_specific_fields else None
     )
@@ -594,6 +730,18 @@ def _provider_hidden_params(
         }
     )
     return params or None
+
+
+def _provider_hidden_params(
+    chunk: object,
+    provider_response_model: str | None,
+    upstream_provider: str | None,
+) -> Mapping[str, object] | None:
+    return _provider_hidden_params_from_parsed(
+        _parsed_provider_hidden_params(get_hidden_params(chunk)),
+        provider_response_model,
+        upstream_provider,
+    )
 
 
 _CallbackArgs = ParamSpec("_CallbackArgs")
@@ -727,6 +875,7 @@ class CustomStreamWrapper:
         self.tool_call = False
         # keep track of the returned chunks - used for calculating the input/output tokens for stream options
         self.chunks: list[ModelResponseStream] = []
+        self._complete_streaming_response: _CompleteStreamingResponse | object = _UNSET_COMPLETE_RESPONSE
         self._repeated_messages_count = 1
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
@@ -734,6 +883,7 @@ class CustomStreamWrapper:
 
         _cached_logging_provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider", None)
         self._cached_logging_llm_provider: str | None = _cached_logging_provider
+        self._is_copilot_provider = "github_copilot" in (_cached_logging_provider, custom_llm_provider)
         added_model_prefix: Final = (
             f"{_cached_logging_provider}/"
             if custom_llm_provider == "openai" and custom_llm_provider != _cached_logging_provider
@@ -741,6 +891,8 @@ class CustomStreamWrapper:
         )
         self._cached_model_prefix: Final = added_model_prefix or recorded_model_prefix
         self._cached_model_name: str = added_model_prefix + (model or "")
+        self._is_openrouter_provider: Final = self.custom_llm_provider == LlmProviders.OPENROUTER.value
+        self._is_cached_response_provider: Final = self.custom_llm_provider == "cached_response"
 
         # Snapshot assumes self._hidden_params is populated from litellm_params
         # at init and never mutated during the stream. If that ever changes,
@@ -751,17 +903,19 @@ class CustomStreamWrapper:
         }
 
         self._post_streaming_hooks: list | None = None
+        self._async_stream_checked_source: object = None
+        self._async_stream_is_async: bool = False
 
     def _check_max_streaming_duration(self) -> None:
         """Raise litellm.Timeout if the stream has exceeded LITELLM_MAX_STREAMING_DURATION_SECONDS."""
-        from litellm.constants import LITELLM_MAX_STREAMING_DURATION_SECONDS
+        max_duration: Final = _litellm_constants.LITELLM_MAX_STREAMING_DURATION_SECONDS
 
-        if LITELLM_MAX_STREAMING_DURATION_SECONDS is None:
+        if max_duration is None:
             return
         elapsed: Final = time.time() - self._stream_created_time
-        if elapsed > LITELLM_MAX_STREAMING_DURATION_SECONDS:
+        if elapsed > max_duration:
             raise litellm.Timeout(
-                message=f"Stream exceeded max streaming duration of {LITELLM_MAX_STREAMING_DURATION_SECONDS}s (elapsed {elapsed:.1f}s)",
+                message=f"Stream exceeded max streaming duration of {max_duration}s (elapsed {elapsed:.1f}s)",
                 model=self.model or "",
                 llm_provider=self.custom_llm_provider or "",
             )
@@ -999,7 +1153,12 @@ class CustomStreamWrapper:
         if not self.chunks[-1].choices or not self.chunks[-2].choices:
             return
 
-        last_content: Final = self.chunks[-1].choices[0].delta.content
+        last_delta: Final = _choice_delta(self.chunks[-1].choices[0])
+        if type(last_delta) is Delta:
+            last_extra: Final = last_delta.__pydantic_extra__
+            last_content: object = last_extra.get("content") if last_extra is not None else None
+        else:
+            last_content = _delta_content(last_delta)
 
         if (
             not isinstance(last_content, str) or len(last_content) <= 2
@@ -1007,7 +1166,12 @@ class CustomStreamWrapper:
             self._repeated_messages_count = 1
             return
 
-        second_to_last_content: Final = self.chunks[-2].choices[0].delta.content
+        prev_delta: Final = _choice_delta(self.chunks[-2].choices[0])
+        if type(prev_delta) is Delta:
+            prev_extra: Final = prev_delta.__pydantic_extra__
+            second_to_last_content: object = prev_extra.get("content") if prev_extra is not None else None
+        else:
+            second_to_last_content = _delta_content(prev_delta)
 
         if last_content == second_to_last_content:
             self._repeated_messages_count += 1
@@ -1165,12 +1329,17 @@ class CustomStreamWrapper:
             is_finished = False
             finish_reason = None
             logprobs = None
-            if str_line and str_line.choices and len(str_line.choices) > 0:
-                if str_line.choices[0].delta is not None and str_line.choices[0].delta.content is not None:
-                    text = str_line.choices[0].delta.content
+            choices = str_line.choices if str_line else None
+            if choices:
+                choice = choices[0]
+                delta = _choice_delta(choice)
+                delta_content = _delta_content(delta) if delta is not None else None
+                if delta_content is not None:
+                    text = delta_content
                 else:  # function/tool calling chunk - when content is None. in this case we just return the original chunk from openai
                     pass
-                if str_line.choices[0].finish_reason:
+                choice_finish_reason = _choice_field(choice, "finish_reason")
+                if choice_finish_reason:
                     is_finished = True  # check if str_line._hidden_params["is_finished"] is True
                     str_line_hidden_params: Final = get_hidden_params(str_line)
                     is_finished_from_hidden_params: Final = (
@@ -1178,19 +1347,15 @@ class CustomStreamWrapper:
                     )
                     if isinstance(is_finished_from_hidden_params, bool):
                         is_finished = is_finished_from_hidden_params
-                    finish_reason = str_line.choices[0].finish_reason
+                    finish_reason = choice_finish_reason
 
                 # checking for logprobs
-                if hasattr(str_line.choices[0], "logprobs") and str_line.choices[0].logprobs is not None:
-                    logprobs = str_line.choices[0].logprobs
-                else:
-                    logprobs = None
+                logprobs = _choice_field(choice, "logprobs")
 
             usage: Final[object] = getattr(str_line, "usage", None)
             copilot_usage: Final[object] = (
                 getattr(str_line, "copilot_usage", None)
-                if "github_copilot" in (self._cached_logging_llm_provider, self.custom_llm_provider)
-                and isinstance(str_line, BaseModel)
+                if self._is_copilot_provider and isinstance(str_line, BaseModel)
                 else None
             )
             payload: Final[dict[str, object] | None] = (
@@ -1307,8 +1472,8 @@ class CustomStreamWrapper:
             raise e
 
     def _served_openrouter_model(self) -> str | None:
-        if self.custom_llm_provider == LlmProviders.OPENROUTER.value or (
-            self.custom_llm_provider == "cached_response"
+        if self._is_openrouter_provider or (
+            self._is_cached_response_provider
             and self.logging_obj.model_call_details.get("custom_llm_provider") == LlmProviders.OPENROUTER.value
         ):
             return self._provider_response_model
@@ -1330,8 +1495,18 @@ class CustomStreamWrapper:
 
         if chunk is not None:
             chunk.pop("model", None)
-        chunk_fields: Final[Mapping[str, object]] = {k: v for k, v in chunk.items() if k != "stream"} if chunk else {}
-        args: Final = _keyword_fields({"model": _model, **chunk_fields})
+            chunk_fields: Final[Mapping[str, object]] = {k: v for k, v in chunk.items() if k != "stream"}
+            args: dict[str, object] = {"model": _model, **chunk_fields}
+        else:
+            args = {"model": _model}
+        if self.response_id is not None and isinstance(self.response_id, str):
+            args["id"] = self.response_id
+        if self.system_fingerprint is not None and isinstance(self.system_fingerprint, str):
+            args["system_fingerprint"] = self.system_fingerprint
+        if self.created is not None and isinstance(
+            self.created, int
+        ):  # maintain same 'created' across all chunks - https://github.com/BerriAI/litellm/issues/11437
+            args["created"] = self.created
 
         model_response: Final = (
             ModelResponseStream(**args)
@@ -1339,16 +1514,15 @@ class CustomStreamWrapper:
             else ModelResponseStream(**args, choices=[StreamingChoices(delta=delta)])
         )
         if self.response_id is not None:
-            model_response.id = self.response_id
+            if model_response.id != self.response_id:
+                model_response.id = self.response_id
         elif model_response.id:
             self.response_id = model_response.id
-        if self.system_fingerprint is not None:
+        if self.system_fingerprint is not None and model_response.system_fingerprint != self.system_fingerprint:
             model_response.system_fingerprint = self.system_fingerprint
-
-        if (
-            self.created is not None
-        ):  # maintain same 'created' across all chunks - https://github.com/BerriAI/litellm/issues/11437
-            model_response.created = self.created
+        if self.created is not None:
+            if model_response.created != self.created:
+                model_response.created = self.created
         else:
             self.created = model_response.created
 
@@ -1356,7 +1530,7 @@ class CustomStreamWrapper:
         # must win over both caller-supplied hidden_params and the computed
         # custom_llm_provider/created_at values, so it comes last.
         if hidden_params is not None:
-            model_response.hidden_params = {
+            hidden_dict = {
                 **hidden_params,
                 "custom_llm_provider": _logging_obj_llm_provider,
                 "created_at": time.time(),
@@ -1364,18 +1538,27 @@ class CustomStreamWrapper:
                 **self._base_hidden_params,
             }
         else:
-            model_response.hidden_params = {
+            hidden_dict = {
                 "custom_llm_provider": _logging_obj_llm_provider,
                 "created_at": time.time(),
                 **recorded_model_prefix,
                 **self._base_hidden_params,
             }
+        private = model_response.__pydantic_private__
+        if private is not None and "_hidden_params" in private:
+            private["_hidden_params"] = hidden_dict
+        else:
+            model_response.hidden_params = hidden_dict
 
-        if len(model_response.choices) > 0 and getattr(model_response.choices[0], "delta") is not None:
+        if delta is not None:
+            pass  # choices already built with the prebuilt delta
+        elif len(model_response.choices) > 0 and _choice_delta(model_response.choices[0]) is not None:
             # do nothing, if object instantiated
             pass
         else:
             model_response.choices = [StreamingChoices(finish_reason=None)]
+        if self._ollama_response_ids.response_id is None:
+            return model_response
         return self._ollama_response_ids.apply(model_response)
 
     def is_delta_empty(self, delta: Delta) -> bool:
@@ -1392,15 +1575,17 @@ class CustomStreamWrapper:
 
         If a valid ID is received in any chunk, use it for the response.
         """
-        if self.response_id is None and id and isinstance(id, str) and id.strip():
+        valid_id: Final = isinstance(id, str) and bool(id.strip())
+        if self.response_id is None and valid_id:
             self.response_id = id
 
-        if id and isinstance(id, str) and id.strip():
+        if valid_id:
             self.received_model_id = id
             model_response.hidden_params["received_model_id"] = id
 
-        if self.response_id is not None and isinstance(self.response_id, str):
-            model_response.id = self.response_id
+        response_id: Final = self.response_id
+        if response_id is not None and isinstance(response_id, str) and model_response.id != response_id:
+            model_response.id = response_id
         return model_response
 
     def copy_model_response_level_provider_specific_fields(
@@ -1481,19 +1666,31 @@ class CustomStreamWrapper:
         return model_response
 
     def _prebuilt_plain_delta(self, chunk: object) -> Delta | None:
-        if (
-            not self._openai_handler_receives_chunk_objects
-            or not isinstance(chunk, (ChatCompletionChunk, ModelResponseStream))
-            or not chunk.choices
+        if not self._openai_handler_receives_chunk_objects or not isinstance(
+            chunk, (ChatCompletionChunk, ModelResponseStream)
         ):
+            return None
+        chunk_choices = chunk.choices
+        if not chunk_choices:
             return None
         upstream_delta: Final = cast(  # cast-ok: [LIT006] runtime delta may be absent
             ChoiceDelta | Delta | None,
-            chunk.choices[0].delta,
+            _choice_delta(chunk_choices[0]),
         )
+        if upstream_delta is None:
+            return None
+        if type(upstream_delta) is Delta:
+            delta_extras = upstream_delta.__pydantic_extra__
+            if delta_extras is not None and (
+                delta_extras.get("function_call") is not None
+                or delta_extras.get("tool_calls") is not None
+                or delta_extras.get("audio") is not None
+                or delta_extras.get("images") is not None
+            ):
+                return None
+            return _delta_from_upstream(upstream_delta)
         if (
-            upstream_delta is None
-            or upstream_delta.function_call is not None
+            upstream_delta.function_call is not None
             or upstream_delta.tool_calls is not None
             or self._has_any_special_delta_attributes(upstream_delta)
         ):
@@ -1509,21 +1706,41 @@ class CustomStreamWrapper:
         return True
 
     def _set_role_on_fresh_delta(self, model_response: ModelResponseStream) -> None:
-        first_choice_claimed: Final = self._claim_role_for_choice(model_response.choices[0].index)
+        first_choice = model_response.choices[0]
+        first_choice_claimed: Final = self._claim_role_for_choice(_choice_field(first_choice, "index"))
         for choice in model_response.choices[1:]:
             set_extra_attribute(
-                choice.delta, "role", "assistant" if self._claim_role_for_choice(choice.index) else None
+                _choice_delta(choice),
+                "role",
+                "assistant" if self._claim_role_for_choice(_choice_field(choice, "index")) else None,
             )
-        delta: Final = model_response.choices[0].delta
+        delta: Final = _choice_delta(first_choice)
         if first_choice_claimed:
             set_extra_attribute(delta, "role", "assistant")
             return
-        if not _holds_only_scalars(delta):
+        if isinstance(delta, BaseModel):
+            scalars_only = _holds_only_scalars_in_model(delta)
+        else:
+            scalars_only = _holds_only_scalars(delta)
+        if not scalars_only:
             self.strip_role_from_delta(model_response)
             return
-        set_extra_attribute(delta, "role", None)
-        if "provider_specific_fields" not in delta.model_fields_set:
-            delta.provider_specific_fields = None
+        if type(delta) is Delta:
+            extra = delta.__pydantic_extra__
+            fields_set = delta.__pydantic_fields_set__
+            if extra is not None:
+                if extra.get("role") is not None or "role" not in fields_set:
+                    extra["role"] = None
+                    fields_set.add("role")
+            else:
+                set_extra_attribute(delta, "role", None)
+            if "provider_specific_fields" not in fields_set:
+                delta.__dict__["provider_specific_fields"] = None
+                fields_set.add("provider_specific_fields")
+        else:
+            set_extra_attribute(delta, "role", None)
+            if "provider_specific_fields" not in delta.model_fields_set:
+                delta.provider_specific_fields = None
 
     def _has_special_delta_content(self, model_response: ModelResponseStream) -> bool:
         """
@@ -1595,10 +1812,6 @@ class CustomStreamWrapper:
         response_obj: Mapping[str, Any],
         plain_delta_created: bool = False,
     ):
-        from litellm.litellm_core_utils.core_helpers import (
-            preserve_upstream_non_openai_attributes,
-        )
-
         response_fields: Final[Mapping[str, object]] = response_obj
         is_chunk_non_empty: Final = self.is_chunk_non_empty(completion_obj, model_response, response_obj)
         upstream_chunk_choice_fields: Final[Mapping[str, object]] = (
@@ -1606,21 +1819,33 @@ class CustomStreamWrapper:
             if litellm.post_call_rules
             else response_obj.get("chunk_choice_fields", _NO_UPSTREAM_CHOICE_FIELDS)
         )
-        chunk_choice_fields: Final = self._take_carried_chunk_choice_fields(response_obj, upstream_chunk_choice_fields)
+        if self.carried_chunk_choice_fields:
+            chunk_choice_fields: Final = self._take_carried_chunk_choice_fields(
+                response_obj, upstream_chunk_choice_fields
+            )
+        else:
+            chunk_choice_fields = upstream_chunk_choice_fields
         sibling_finish_reason: Final[str | None] = response_obj.get("sibling_finish_reason")
 
         if is_chunk_non_empty:  # cannot set content of an OpenAI Object to be an empty string
             self.raise_on_model_repetition()
-            hold, model_response_str = self.check_special_tokens(
-                chunk=completion_obj["content"],
-                finish_reason=model_response.choices[0].finish_reason,
-            )  # filter out bos/eos tokens from openai-compatible hf endpoints
+            if self.custom_llm_provider == "sagemaker":
+                hold, model_response_str = self.check_special_tokens(
+                    chunk=completion_obj["content"],
+                    finish_reason=model_response.choices[0].finish_reason,
+                )  # filter out bos/eos tokens from openai-compatible hf endpoints
+            else:
+                hold, model_response_str = False, completion_obj["content"]
 
             if hold is False:
                 ## check if openai/azure chunk
                 original_chunk: Final[object] = response_fields.get("original_chunk", None)
                 if original_chunk:
-                    upstream_chunk: Final = require_attributes(original_chunk, _UpstreamChunkLike, "choices")
+                    upstream_chunk: Final = (
+                        cast(_UpstreamChunkLike, original_chunk)
+                        if isinstance(original_chunk, (ChatCompletionChunk, ModelResponseStream))
+                        else require_attributes(original_chunk, _UpstreamChunkLike, "choices")
+                    )
                     if len(upstream_chunk.choices) > 0:
                         upstream_choice: Final = (
                             original_chunk.choices[0]
@@ -1631,29 +1856,52 @@ class CustomStreamWrapper:
                         )
                         upstream_delta: Final = cast(  # cast-ok: [LIT006] runtime delta may be absent
                             ChoiceDelta | Delta | None,
-                            getattr(upstream_choice, "delta", None),
+                            _choice_delta(upstream_choice) if upstream_choice is not None else None,
                         )
-                        upstream_choice_extra_keys: Final = frozenset(
-                            (upstream_choice.__pydantic_extra__ or {}) if upstream_choice is not None else ()
+                        upstream_extras: Final = upstream_choice.__pydantic_extra__ if upstream_choice is not None else None
+                        upstream_choice_extra_keys: Final = (
+                            frozenset(upstream_extras) if upstream_extras else _EMPTY_FROZENSET
                         )
-                        upstream_logprobs: Final[object] = getattr(upstream_choice, "logprobs", None)
+                        upstream_logprobs: Final[object] = (
+                            _choice_field(upstream_choice, "logprobs") if upstream_choice is not None else None
+                        )
+                        upstream_delta_is_scalar = upstream_delta is None or (
+                            _holds_only_scalars_in_model(upstream_delta)
+                            if isinstance(upstream_delta, BaseModel)
+                            else _holds_only_scalars(upstream_delta)
+                        )
                         can_reuse_choice: Final = (
                             upstream_choice is not None
                             and upstream_delta is not None
                             and "enhancements" not in upstream_choice_extra_keys
                             and upstream_logprobs is None
-                            and _holds_only_scalars(upstream_delta)
+                            and upstream_delta_is_scalar
                         )
                         if can_reuse_choice and upstream_choice is not None:
-                            set_extra_attribute(model_response.choices[0], "finish_reason", None)
-                            set_extra_attribute(model_response.choices[0], "index", upstream_choice.index)
-                            _prepend_upstream_choice_extras(
-                                model_response.choices[0],
-                                upstream_choice,
-                                upstream_choice_extra_keys
-                                - _STREAMING_CHOICE_KEYS
-                                - _closing_only_fields_to_hold_back(original_chunk, upstream_choice),
-                            )
+                            model_response_choice = model_response.choices[0]
+                            if type(model_response_choice) is StreamingChoices:
+                                choice_extras = model_response_choice.__pydantic_extra__
+                                upstream_index = _choice_field(upstream_choice, "index")
+                                if choice_extras is not None:
+                                    if choice_extras.get("finish_reason") is not None:
+                                        choice_extras["finish_reason"] = None
+                                    if choice_extras.get("index") != upstream_index:
+                                        choice_extras["index"] = upstream_index
+                                else:
+                                    set_extra_attribute(model_response_choice, "finish_reason", None)
+                                    set_extra_attribute(model_response_choice, "index", upstream_index)
+                            else:
+                                set_extra_attribute(model_response_choice, "finish_reason", None)
+                                set_extra_attribute(model_response_choice, "index", upstream_choice.index)
+                            base_extra_keys: Final = upstream_choice_extra_keys - _STREAMING_CHOICE_KEYS
+                            if base_extra_keys:
+                                extra_keys_to_prepend: Final = base_extra_keys - _closing_only_fields_to_hold_back(
+                                    original_chunk, upstream_choice
+                                )
+                                if extra_keys_to_prepend:
+                                    _prepend_upstream_choice_extras(
+                                        model_response_choice, upstream_choice, extra_keys_to_prepend
+                                    )
                         else:
                             choices: Final[list[StreamingChoices]] = []
                             for choice in upstream_chunk.choices:
@@ -1677,12 +1925,14 @@ class CustomStreamWrapper:
                             setattr(model_response, "choices", choices)
                     else:
                         return
-                    model_response.system_fingerprint = upstream_chunk.system_fingerprint
+                    upstream_fingerprint: Final = upstream_chunk.system_fingerprint
+                    model_response.system_fingerprint = upstream_fingerprint
                     set_extra_attribute(model_response, "citations", stored_attribute(upstream_chunk, "citations"))
-                    preserve_upstream_non_openai_attributes(
-                        model_response=model_response,
-                        original_chunk=original_chunk,
-                    )
+                    if _needs_preserve_upstream_attributes(original_chunk):
+                        preserve_upstream_non_openai_attributes(
+                            model_response=model_response,
+                            original_chunk=original_chunk,
+                        )
 
                     self._set_role_on_fresh_delta(model_response)
                     if verbose_logger.isEnabledFor(logging.DEBUG):
@@ -1702,12 +1952,14 @@ class CustomStreamWrapper:
                     if _index is not None:
                         set_extra_attribute(model_response.choices[0], "index", _index)
 
-                _apply_choice_fields(model_response.choices[0], chunk_choice_fields)
+                if chunk_choice_fields:
+                    _apply_choice_fields(model_response.choices[0], chunk_choice_fields)
                 if sibling_finish_reason is not None:
                     self._finish_sibling_choice(model_response.choices[0], sibling_finish_reason)
                 elif response_obj.get("is_finished"):
                     self._apply_finish_choice_fields(model_response.choices[0], VLLM_FINISH_CHOICE_FIELDS)
-                self._optional_combine_thinking_block_in_choices(model_response=model_response)
+                if self.merge_reasoning_content_in_choices is True:
+                    self._optional_combine_thinking_block_in_choices(model_response=model_response)
 
                 return model_response
             else:
@@ -1760,10 +2012,11 @@ class CustomStreamWrapper:
             # empty and non-empty delta final chunks).
             _original_chunk: Final[object] = response_fields.get("original_chunk", None)
             if _original_chunk is not None:
-                preserve_upstream_non_openai_attributes(
-                    model_response=model_response,
-                    original_chunk=_original_chunk,
-                )
+                if _needs_preserve_upstream_attributes(_original_chunk):
+                    preserve_upstream_non_openai_attributes(
+                        model_response=model_response,
+                        original_chunk=_original_chunk,
+                    )
                 _keep_single_upstream_choice_extras(model_response, response_obj)
 
             if _is_delta_empty:
@@ -1855,7 +2108,10 @@ class CustomStreamWrapper:
                 chunk.choices[0].finish_reason = None
             return _ProviderChunkEarlyReturn(chunk)
 
-        chunk_fields: Final = as_str_mapping(chunk)
+        if isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)):
+            chunk_fields: Final = None
+        else:
+            chunk_fields = as_str_mapping(chunk)
         generic_chunk: Final = chunk_fields if isinstance(chunk_fields, dict) else None
         has_only_generic_fields: Final = generic_chunk is not None and generic_chunk_has_all_required_fields(
             chunk=generic_chunk
@@ -2107,20 +2363,19 @@ class CustomStreamWrapper:
                 self.received_finish_reason = response_obj["finish_reason"]
         else:  # openai / azure chat model
             self.uses_openai_chat_stream = True
-            if isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)):
-                self._openai_handler_receives_chunk_objects = True
-            if isinstance(chunk, ChatCompletionChunk) and any(
-                str(choice.finish_reason) == "abort" for choice in chunk.choices or ()
+            if not self._openai_handler_receives_chunk_objects and isinstance(
+                chunk, (ChatCompletionChunk, ModelResponseStream)
             ):
-                raise litellm.InternalServerError(
-                    message="Upstream generation aborted (finish_reason=abort)",
-                    model=chunk.model,
-                    llm_provider=self.custom_llm_provider,
-                )
-            if self.custom_llm_provider in [
-                LlmProviders.AZURE.value,
-                LlmProviders.AZURE_AI.value,
-            ]:
+                self._openai_handler_receives_chunk_objects = True
+            if isinstance(chunk, ChatCompletionChunk):
+                for abort_choice in chunk.choices or ():
+                    if abort_choice.finish_reason is not None and str(abort_choice.finish_reason) == "abort":
+                        raise litellm.InternalServerError(
+                            message="Upstream generation aborted (finish_reason=abort)",
+                            model=chunk.model,
+                            llm_provider=self.custom_llm_provider,
+                        )
+            if self.custom_llm_provider in _AZURE_LLM_PROVIDERS:
                 upstream_model: Final = (
                     chunk.model
                     if isinstance(chunk, BaseModel) and has_attributes(chunk, _ModelNamedChunkLike, "model")
@@ -2141,12 +2396,14 @@ class CustomStreamWrapper:
                     )
                 self.received_finish_reason = response_obj["finish_reason"]
             self._record_finishes(chunk)
-            if response_obj.get("original_chunk", None) is not None:
-                if hasattr(response_obj["original_chunk"], "id"):
-                    model_response = self.set_model_id(response_obj["original_chunk"].id, model_response)
-                if hasattr(response_obj["original_chunk"], "system_fingerprint"):
-                    model_response.system_fingerprint = response_obj["original_chunk"].system_fingerprint
-                    self.system_fingerprint = response_obj["original_chunk"].system_fingerprint
+            original_upstream_chunk = response_obj.get("original_chunk", None)
+            if original_upstream_chunk is not None:
+                if hasattr(original_upstream_chunk, "id"):
+                    model_response = self.set_model_id(original_upstream_chunk.id, model_response)
+                if hasattr(original_upstream_chunk, "system_fingerprint"):
+                    upstream_fingerprint = original_upstream_chunk.system_fingerprint
+                    model_response.system_fingerprint = upstream_fingerprint
+                    self.system_fingerprint = upstream_fingerprint
             if response_obj["logprobs"] is not None:
                 model_response.choices[0].logprobs = CHOICE_LOGPROBS_OR_JSON.validate_python(response_obj["logprobs"])
 
@@ -2171,7 +2428,152 @@ class CustomStreamWrapper:
                     )
         return _ProviderChunkParsed(response_obj)
 
+    def _try_reuse_plain_openai_chunk(self, chunk: object) -> ModelResponseStream | None:
+        """Reuse a freshly parsed OpenAI-compatible plain-text chunk as the processed chunk.
+
+        Only activates for exact-shape ModelResponseStream chunks produced by a stream
+        chunk_parser (marked by BaseModelResponseIterator) that take the standard
+        openai-compatible dispatch branch with a single scalar content delta. The generic
+        path is kept for every other shape/state. The mutated object reproduces the exact
+        field state the generic path would build for a new ModelResponseStream.
+        """
+        if type(chunk) is not ModelResponseStream:
+            return None
+        private = chunk.__pydantic_private__
+        if type(private) is not dict:
+            return None
+        marker = private.get(PARSED_CHUNK_PRIVATE_KEY)
+        if marker is not True and marker != PARSED_PLAIN_DELTA_MARKER:
+            return None
+        if litellm.post_call_rules or self.merge_reasoning_content_in_choices:
+            return None
+        if (
+            self._attributes_before_first_choice
+            or self.carried_chunk_choice_fields
+            or self.received_finish_reason is not None
+            or self.sent_last_chunk
+            or self._ollama_response_ids.response_id is not None
+        ):
+            return None
+        provider = self.custom_llm_provider
+        if (
+            (provider is not None and provider in litellm._custom_providers)
+            or provider in _PLAIN_STREAM_SKIP_PROVIDERS
+            or self.model == "replicate"
+            or self._is_openrouter_provider
+            or self._is_cached_response_provider
+            or self._is_copilot_provider
+        ):
+            return None
+        if marker == PARSED_PLAIN_DELTA_MARKER:
+            # chunk_parser already validated the plain single-choice delta shape.
+            chunk_dict = chunk.__dict__
+            chunk_id = chunk_dict["id"]
+            upstream_fingerprint = chunk_dict.get("system_fingerprint")
+            choice = chunk_dict["choices"][0]
+            choice_extras = choice.__pydantic_extra__
+            delta = choice_extras["delta"]
+            delta_extras = delta.__pydantic_extra__
+        else:
+            hidden = private.get("_hidden_params")
+            if type(hidden) is not dict or hidden:
+                return None
+            if chunk.__pydantic_extra__:
+                return None
+            if chunk.provider_specific_fields is not None:
+                return None
+            chunk_dict = chunk.__dict__
+            chunk_id = chunk_dict.get("id")
+            if type(chunk_id) is not str or not chunk_id or chunk_id.isspace():
+                return None
+            upstream_fingerprint = chunk_dict.get("system_fingerprint")
+            if upstream_fingerprint == "fp_ollama":
+                return None
+            choices = chunk_dict.get("choices")
+            if type(choices) is not list or len(choices) != 1:
+                return None
+            choice = choices[0]
+            if type(choice) is not StreamingChoices:
+                return None
+            choice_extras = choice.__pydantic_extra__
+            if type(choice_extras) is not dict or len(choice_extras) != 4:
+                return None
+            if "finish_reason" not in choice_extras or "logprobs" not in choice_extras or "index" not in choice_extras:
+                return None
+            if choice_extras["finish_reason"] is not None or choice_extras["logprobs"] is not None:
+                return None
+            delta = choice_extras.get("delta")
+            if type(delta) is not Delta:
+                return None
+            delta_extras = delta.__pydantic_extra__
+            if type(delta_extras) is not dict or len(delta_extras) != 5:
+                return None
+            if "content" not in delta_extras or "role" not in delta_extras:
+                return None
+            content = delta_extras["content"]
+            if type(content) is not str or not content:
+                return None
+            if "function_call" not in delta_extras or "tool_calls" not in delta_extras or "audio" not in delta_extras:
+                return None
+            if (
+                delta_extras["function_call"] is not None
+                or delta_extras["tool_calls"] is not None
+                or delta_extras["audio"] is not None
+            ):
+                return None
+            delta_values = delta.__dict__
+            if len(delta_values) != 1 or delta_values.get("provider_specific_fields") is not None:
+                return None
+
+        # All structural conditions hold: mirror the generic openai-compatible branch.
+        private.pop(PARSED_CHUNK_PRIVATE_KEY, None)
+        self._openai_handler_receives_chunk_objects = True
+        self.uses_openai_chat_stream = True
+        self.intermittent_finish_reason = None
+        self.response_id = chunk_id
+        self.received_model_id = chunk_id
+        provider_model = chunk_dict.get("model")
+        if isinstance(provider_model, str) and provider_model:
+            self._provider_response_model = provider_model
+        else:
+            provider_model = self._provider_response_model
+        self.system_fingerprint = upstream_fingerprint
+        if self.created is None:
+            self.created = int(time.time())
+        chunk_dict["created"] = self.created
+        chunk_dict["model"] = self.model
+        chunk_dict["object"] = "chat.completion.chunk"
+
+        hidden_params: dict[str, object] = {}
+        if provider_model is not None:
+            hidden_params["provider_response_model"] = provider_model
+        hidden_params["custom_llm_provider"] = self._cached_logging_llm_provider
+        hidden_params["created_at"] = time.time()
+        if self._cached_model_prefix:
+            hidden_params[LITELLM_MODEL_PREFIX_HIDDEN_PARAM] = self._cached_model_prefix
+        hidden_params.update(self._base_hidden_params)
+        hidden_params["received_model_id"] = chunk_id
+        private["_hidden_params"] = hidden_params
+
+        delta_extras["role"] = "assistant" if self._claim_role_for_choice(choice_extras["index"]) else None
+        delta_fields_set = delta.__pydantic_fields_set__
+        if "provider_specific_fields" not in delta_fields_set:
+            delta_fields_set.add("provider_specific_fields")
+        object.__setattr__(chunk, "__pydantic_extra__", {"citations": None})
+        object.__setattr__(chunk, "__pydantic_fields_set__", set(_PLAIN_STREAM_CHUNK_FIELDS_SET))
+        self.raise_on_model_repetition()
+        return chunk
+
     def chunk_creator(self, chunk: object):
+        fast_chunk: ModelResponseStream | None
+        try:
+            fast_chunk = self._try_reuse_plain_openai_chunk(chunk)
+        except Exception as e:  # noqa: BLE001  # mirror chunk_creator's exception mapping
+            traceback.format_exc()
+            setattr(e, "message", str(e))
+            raise self._map_stream_exception(e)
+        if fast_chunk is not None:
+            return fast_chunk
         if isinstance(chunk, ModelResponseStream) and chunk.provider_specific_fields:
             self.logging_obj.record_native_bedrock_guardrail(chunk.provider_specific_fields)
         if self.custom_llm_provider != "cached_response" and isinstance(
@@ -2185,14 +2587,15 @@ class CustomStreamWrapper:
         provider_response_model: Final = _provider_response_model(chunk)
         if provider_response_model is not None:
             self._provider_response_model = provider_response_model
-        upstream_provider: Final = _provider_upstream_provider(chunk)
+        parsed_chunk_hidden: Final = _parsed_provider_hidden_params(_chunk_hidden_params(chunk))
+        upstream_provider: Final = _upstream_provider_from_parsed(parsed_chunk_hidden)
         if self._upstream_provider is None and upstream_provider is not None:
             self._upstream_provider = upstream_provider
         prebuilt_delta: Final = self._prebuilt_plain_delta(chunk)
         plain_delta_created: bool = prebuilt_delta is not None  # rebind-ok: the first chunk builds its delta below
         model_response = self.model_response_creator(
-            hidden_params=_provider_hidden_params(
-                chunk,
+            hidden_params=_provider_hidden_params_from_parsed(
+                parsed_chunk_hidden,
                 self._provider_response_model,
                 self._upstream_provider,
             ),
@@ -2211,7 +2614,9 @@ class CustomStreamWrapper:
                 return _without_token_ids_under_post_call_rules(dispatch_result.value)
             response_obj = dispatch_result.response_obj
 
-            model_response.model = self._served_openrouter_model() or self.model
+            _upstream_model: Final = self._served_openrouter_model() or self.model
+            if model_response.model != _upstream_model:
+                model_response.model = _upstream_model
             ## FUNCTION CALL PARSING
             original_chunk: Final = response_obj.get("original_chunk") if response_obj is not None else None
             if (
@@ -2226,8 +2631,10 @@ class CustomStreamWrapper:
                     )
                 upstream_chunk: Final = require_attributes(original_chunk, _UpstreamChunkLike, "choices")
                 if upstream_chunk.choices and len(upstream_chunk.choices) > 0:
-                    delta: Final = upstream_chunk.choices[0].delta
-                    if delta is not None and (delta.function_call is not None or delta.tool_calls is not None):
+                    delta: Final = _choice_delta(upstream_chunk.choices[0])
+                    if prebuilt_delta is not None:
+                        pass
+                    elif delta is not None and (delta.function_call is not None or delta.tool_calls is not None):
                         try:
                             model_response.system_fingerprint = upstream_chunk.system_fingerprint
                             ## AZURE - check if arguments is not None
@@ -2265,7 +2672,7 @@ class CustomStreamWrapper:
                             model_response.choices[0].delta = Delta()
                     elif self._has_any_special_delta_attributes(delta):
                         self._handle_special_delta_attributes(delta, model_response)
-                    elif prebuilt_delta is None:
+                    else:
                         plain_delta: Final = _delta_from_upstream(delta)
                         model_response.choices[0].delta = plain_delta if plain_delta is not None else Delta()
                         plain_delta_created = plain_delta is not None  # rebind-ok: the first chunk builds its delta
@@ -2466,14 +2873,14 @@ class CustomStreamWrapper:
         """
         Caches the streaming response
         """
-        if not cache_hit and self.logging_obj.llm_caching_handler is not None:
+        if not cache_hit and litellm.cache is not None and self.logging_obj.llm_caching_handler is not None:
             self.logging_obj.llm_caching_handler.sync_add_streaming_response_to_cache(processed_chunk)
 
     async def async_cache_streaming_response(self, processed_chunk, cache_hit: bool):
         """
         Caches the streaming response
         """
-        if not cache_hit and self.logging_obj.llm_caching_handler is not None:
+        if not cache_hit and litellm.cache is not None and self.logging_obj.llm_caching_handler is not None:
             await self.logging_obj.llm_caching_handler.add_streaming_response_to_cache(processed_chunk)
 
     def run_success_logging_and_cache_storage(self, processed_chunk: object, cache_hit: bool):
@@ -2838,8 +3245,9 @@ class CustomStreamWrapper:
                     if response.choices:
                         choice = response.choices[0]
                         if isinstance(choice, StreamingChoices):
-                            self._accumulate_streamed_delta(choice.delta)
-                    self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
+                            self._accumulate_streamed_delta(_choice_delta(choice))
+                    if litellm.post_call_rules:
+                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                     # HANDLE STREAM OPTIONS
                     self.chunks.append(response)
 
@@ -2894,40 +3302,66 @@ class CustomStreamWrapper:
                 self.close()
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
-                complete_streaming_response: Final = self._build_complete_streaming_response()
-                response = self._new_usage_chunk()
+                cached_complete: Final = self._complete_streaming_response
+                built_now: Final = cached_complete is _UNSET_COMPLETE_RESPONSE
+                if built_now:
+                    complete_streaming_response: Final = self._build_complete_streaming_response()
+                    self._complete_streaming_response = complete_streaming_response
+                else:
+                    complete_streaming_response = cast(_CompleteStreamingResponse, cached_complete)
                 logs_stream_end: Final = not self.sent_stream_usage
+                will_return_usage_chunk: Final = self.sent_stream_usage is False and self.send_stream_usage is True
+                response: ModelResponseStream | None = (
+                    self._new_usage_chunk()
+                    if will_return_usage_chunk or (complete_streaming_response is None and logs_stream_end)
+                    else None
+                )
                 if complete_streaming_response is not None:
                     self._propagate_usage_cost_to_hidden_params(
                         complete_streaming_response, self.custom_llm_provider, self.chunks
                     )
-
-                    setattr(
-                        response,
-                        "usage",
-                        getattr(complete_streaming_response, "usage"),
-                    )
-                    _stamp_served_service_tier(response, complete_streaming_response)
-                    _stamp_streamed_metrics(response, complete_streaming_response)
-                    _stamp_usage_cost(response, complete_streaming_response)
-                    self._record_final_response_cost(complete_streaming_response)
-                    try:
-                        _cache_copy = complete_streaming_response.model_copy(deep=True)
-                        _log_copy = complete_streaming_response.model_copy(deep=True)
-                    except RuntimeError:
-                        _cache_copy = complete_streaming_response.model_copy()
-                        _log_copy = complete_streaming_response.model_copy()
-                    self.cache_streaming_response(
-                        processed_chunk=_cache_copy,
-                        cache_hit=cache_hit,
-                    )
-                    if logs_stream_end:
-                        executor.submit(
-                            _with_agent_context(self.logging_obj.stream_end_success_handler),
-                            _log_copy,
-                            cache_hit,
+                    if response is not None:
+                        setattr(
+                            response,
+                            "usage",
+                            getattr(complete_streaming_response, "usage"),
                         )
-                elif logs_stream_end:
+                        _stamp_served_service_tier(response, complete_streaming_response)
+                        _stamp_streamed_metrics(response, complete_streaming_response)
+                        _stamp_usage_cost(response, complete_streaming_response)
+                    if built_now:
+                        self._record_final_response_cost(complete_streaming_response)
+                        needs_cache_copy: Final = (
+                            not cache_hit
+                            and litellm.cache is not None
+                            and self.logging_obj.llm_caching_handler is not None
+                        )
+                        if needs_cache_copy or logs_stream_end:
+                            try:
+                                _cache_copy = (
+                                    complete_streaming_response.model_copy(deep=True) if needs_cache_copy else None
+                                )
+                                _log_copy = complete_streaming_response.model_copy(deep=True) if logs_stream_end else None
+                            except RuntimeError:
+                                _cache_copy = (
+                                    complete_streaming_response.model_copy() if needs_cache_copy else None
+                                )
+                                _log_copy = complete_streaming_response.model_copy() if logs_stream_end else None
+                        else:
+                            _cache_copy = None
+                            _log_copy = None
+                        if needs_cache_copy and _cache_copy is not None:
+                            self.cache_streaming_response(
+                                processed_chunk=_cache_copy,
+                                cache_hit=cache_hit,
+                            )
+                        if logs_stream_end and _log_copy is not None:
+                            executor.submit(
+                                _with_agent_context(self.logging_obj.stream_end_success_handler),
+                                _log_copy,
+                                cache_hit,
+                            )
+                elif logs_stream_end and response is not None:
                     executor.submit(
                         _with_agent_context(self.logging_obj.stream_end_success_handler), response, cache_hit
                     )
@@ -2947,9 +3381,9 @@ class CustomStreamWrapper:
                     if final_usage is not None:
                         self._last_returned_hidden_params["usage"] = final_usage
 
-                if self.sent_stream_usage is False and self.send_stream_usage is True:
+                if will_return_usage_chunk:
                     self.sent_stream_usage = True
-                    return response
+                    return cast(ModelResponseStream, response)
                 self.close()
                 raise  # Re-raise StopIteration
             else:
@@ -3028,10 +3462,14 @@ class CustomStreamWrapper:
             if self.completion_stream is None:
                 await self.fetch_stream()
 
-            if is_async_iterable(self.completion_stream):
+            stream_source: Final = self.completion_stream
+            if stream_source is not self._async_stream_checked_source:
+                self._async_stream_is_async = is_async_iterable(stream_source)
+                self._async_stream_checked_source = stream_source
+            if self._async_stream_is_async:
                 while True:
                     chunk = await self._anext_upstream_chunk()
-                    if chunk == "None" or chunk is None:
+                    if chunk is None or (type(chunk) is not ModelResponseStream and chunk == "None"):
                         continue  # skip None chunks
 
                     elif self.custom_llm_provider == "gemini" and _has_no_parts(chunk):
@@ -3046,16 +3484,18 @@ class CustomStreamWrapper:
                     if processed_chunk.choices:
                         choice = processed_chunk.choices[0]
                         if isinstance(choice, StreamingChoices):
-                            self._accumulate_streamed_delta(choice.delta)
+                            self._accumulate_streamed_delta(_choice_delta(choice))
                     self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                     # Add mcp_list_tools to first chunk if present
                     if not self.sent_first_chunk and processed_chunk.choices:
                         processed_chunk = self._add_mcp_list_tools_to_first_chunk(processed_chunk)
                         self.sent_first_chunk = True
 
-                    _has_usage = (
-                        hasattr(processed_chunk, "usage") and getattr(processed_chunk, "usage", None) is not None
-                    )
+                    if type(processed_chunk) is ModelResponseStream:
+                        processed_extra = processed_chunk.__pydantic_extra__
+                        _has_usage = processed_extra is not None and processed_extra.get("usage") is not None
+                    else:
+                        _has_usage = getattr(processed_chunk, "usage", None) is not None
 
                     if _has_usage:
                         usage_free_chunk = self._record_and_strip_usage_chunk(processed_chunk)
@@ -3067,7 +3507,8 @@ class CustomStreamWrapper:
                         self.chunks.append(processed_chunk)
 
                     # add usage as hidden param
-                    self._maybe_set_final_chunk_usage(processed_chunk)
+                    if self.sent_last_chunk is True and not self.send_stream_usage:
+                        self._set_final_chunk_usage(processed_chunk)
 
                     # Call post-call streaming deployment hook for final chunk
                     if self.sent_last_chunk is True:
@@ -3093,7 +3534,7 @@ class CustomStreamWrapper:
                         if processed_chunk.choices:
                             choice = processed_chunk.choices[0]
                             if isinstance(choice, StreamingChoices):
-                                self._accumulate_streamed_delta(choice.delta)
+                                self._accumulate_streamed_delta(_choice_delta(choice))
                         self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                         if (returned_chunk := self._returned_sync_stream_chunk(processed_chunk)) is None:
                             continue
@@ -3133,32 +3574,48 @@ class CustomStreamWrapper:
         from litellm.responses.streaming_iterator import spawn_logging_task
 
         if self.sent_last_chunk is True:
-            complete_streaming_response: Final = await self._async_build_complete_streaming_response()
-            response: Final = self._new_usage_chunk()
+            cached_complete: Final = self._complete_streaming_response
+            built_now: Final = cached_complete is _UNSET_COMPLETE_RESPONSE
+            if built_now:
+                complete_streaming_response: Final = await self._async_build_complete_streaming_response()
+                self._complete_streaming_response = complete_streaming_response
+            else:
+                complete_streaming_response = cast(_CompleteStreamingResponse, cached_complete)
+            will_return_usage_chunk: Final = self.sent_stream_usage is False and self.send_stream_usage is True
+            response: ModelResponseStream | None = (
+                self._new_usage_chunk() if will_return_usage_chunk else None
+            )
             if complete_streaming_response is not None:
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
                 )
-
-                setattr(
-                    response,
-                    "usage",
-                    getattr(complete_streaming_response, "usage"),
-                )
-                _stamp_served_service_tier(response, complete_streaming_response)
-                _stamp_streamed_metrics(response, complete_streaming_response)
-                _stamp_usage_cost(response, complete_streaming_response)
-                await self._async_record_final_response_cost(complete_streaming_response)
-                try:
-                    _copy = complete_streaming_response.model_copy(deep=True)
-                except RuntimeError:
-                    _copy = complete_streaming_response.model_copy()
-                asyncio.create_task(
-                    self.async_cache_streaming_response(
-                        processed_chunk=_copy,
-                        cache_hit=cache_hit,
+                if response is not None:
+                    setattr(
+                        response,
+                        "usage",
+                        getattr(complete_streaming_response, "usage"),
                     )
-                )
+                    _stamp_served_service_tier(response, complete_streaming_response)
+                    _stamp_streamed_metrics(response, complete_streaming_response)
+                    _stamp_usage_cost(response, complete_streaming_response)
+                if built_now:
+                    await self._async_record_final_response_cost(complete_streaming_response)
+                    if (
+                        not cache_hit
+                        and litellm.cache is not None
+                        and self.logging_obj.llm_caching_handler is not None
+                    ):
+                        try:
+                            _copy = complete_streaming_response.model_copy(deep=True)
+                        except RuntimeError:
+                            _copy = complete_streaming_response.model_copy()
+                        # Hand the response to the cache handler before the next
+                        # __anext__() raises StopAsyncIteration; this schedules the
+                        # tracked cache-write task deterministically (no fire-and-forget race).
+                        await self.async_cache_streaming_response(
+                            processed_chunk=_copy,
+                            cache_hit=cache_hit,
+                        )
             # Update hidden_params with final usage from
             # stream_chunk_builder (see sync __next__ for full comment).
             if (
@@ -3170,9 +3627,9 @@ class CustomStreamWrapper:
                 if final_usage is not None:
                     self._last_returned_hidden_params["usage"] = final_usage
 
-            if self.sent_stream_usage is False and self.send_stream_usage is True:
+            if will_return_usage_chunk:
                 self.sent_stream_usage = True
-                return response
+                return cast(ModelResponseStream, response)
 
             _deferred_cb: Final = getattr(
                 self.logging_obj,
@@ -3348,10 +3805,29 @@ class CustomStreamWrapper:
 
     @classmethod
     def _delta_disqualifies_continuation(cls, delta: object) -> bool:
+        if type(delta) is Delta:
+            extra = delta.__pydantic_extra__
+            if extra and (
+                extra.get("tool_calls")
+                or extra.get("function_call")
+                or extra.get("reasoning_details")
+                or extra.get("audio")
+                or extra.get("images")
+                or extra.get("annotations")
+            ):
+                return True
+            values = delta.__dict__
+            return bool(
+                values.get("reasoning_content")
+                or values.get("reasoning_details")
+                or values.get("thinking_blocks")
+                or values.get("reasoning_items")
+            )
+        fields: Final = cls._CONTINUATION_DISQUALIFYING_DELTA_FIELDS
         get: Final = getattr(delta, "get", None)
         if not callable(get):
             return False
-        return any(get(field) for field in cls._CONTINUATION_DISQUALIFYING_DELTA_FIELDS)
+        return any(get(field) for field in fields)
 
     def _new_usage_chunk(self) -> ModelResponseStream:
         usage_chunk: Final = self.model_response_creator()
@@ -3377,8 +3853,33 @@ class CustomStreamWrapper:
         return self._record_and_strip_usage_chunk(chunk)
 
     def _accumulate_streamed_delta(self, delta: object) -> None:
+        content: object
+        if type(delta) is Delta:
+            extra = delta.__pydantic_extra__
+            content = extra.get("content") if extra is not None else None
+            self.response_uptil_now += content if isinstance(content, str) else ""
+            if not self._emitted_disqualifying_content:
+                if extra is not None and (
+                    extra.get("tool_calls")
+                    or extra.get("function_call")
+                    or extra.get("reasoning_details")
+                    or extra.get("audio")
+                    or extra.get("images")
+                    or extra.get("annotations")
+                ):
+                    self._emitted_disqualifying_content = True
+                else:
+                    values: Final = delta.__dict__
+                    if (
+                        values.get("reasoning_content")
+                        or values.get("reasoning_details")
+                        or values.get("thinking_blocks")
+                        or values.get("reasoning_items")
+                    ):
+                        self._emitted_disqualifying_content = True
+            return
         get: Final = getattr(delta, "get", None)
-        content: Final = get("content") if callable(get) else None
+        content = get("content") if callable(get) else None
         self.response_uptil_now += content if isinstance(content, str) else ""
         if not self._emitted_disqualifying_content and self._delta_disqualifies_continuation(delta):
             self._emitted_disqualifying_content = True

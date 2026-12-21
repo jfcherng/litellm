@@ -68,7 +68,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CallTypes, LlmProvidersSet
-from litellm.utils import client
+from litellm.utils import cached_catalog_model_info, client
 
 from ..adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -131,6 +131,20 @@ def _bridges_to_responses_api(model: str, custom_llm_provider: str, deployment_m
     return model_info.get("mode") == "responses"
 
 
+_PREFIX_STRIP_BRIDGE_SPECIAL_PROVIDERS: Final = frozenset(
+    {
+        "openai",
+        "azure",
+        "azure_ai",
+        "chatgpt",
+        "github_copilot",
+        "vertex_ai",
+        "xai",
+        "bedrock_mantle",
+    }
+)
+
+
 def _responses_mode_is_lost_by_prefix_strip(
     requested_model: str, resolved_model: str, custom_llm_provider: str, deployment_model_info: object
 ) -> bool:
@@ -142,6 +156,24 @@ def _responses_mode_is_lost_by_prefix_strip(
     """
     if requested_model == resolved_model:
         return False
+    if (
+        custom_llm_provider not in _PREFIX_STRIP_BRIDGE_SPECIAL_PROVIDERS
+        and isinstance(deployment_model_info, Mapping)
+        and deployment_model_info.get("mode") == "chat"
+        and not requested_model.startswith("responses/")
+    ):
+        # For a deployment pinned to chat (without special provider rules or a
+        # responses/ prefix), the requested model can only bridge when its shared
+        # catalog row says responses (the pin then defers to a responses-only row).
+        try:
+            catalog_row: object = cached_catalog_model_info(
+                model=requested_model, custom_llm_provider=custom_llm_provider
+            )
+        except Exception:  # noqa: BLE001  # a failing catalog read falls back to the full bridge check
+            catalog_row = None
+        else:
+            if not (isinstance(catalog_row, Mapping) and catalog_row.get("mode") == "responses"):
+                return False
     return _bridges_to_responses_api(
         requested_model, custom_llm_provider, deployment_model_info
     ) and not _bridges_to_responses_api(resolved_model, custom_llm_provider, deployment_model_info)

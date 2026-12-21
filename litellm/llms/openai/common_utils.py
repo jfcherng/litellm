@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 import litellm
 from litellm.exceptions import error_response_without_credentials
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, iter_items
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning_params
 from litellm.litellm_core_utils.token_counter import token_counter, usage_tokenizer_model
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
@@ -51,21 +51,53 @@ def _is_plain_dict(value: object) -> bool:
     return isinstance(value, dict)
 
 
-def _is_list(value: object) -> bool:
-    return isinstance(value, list)
-
-
 def _contains_cache_control(value: object) -> bool:
     pending: Final[list[object]] = [value]  # mutable-ok: a local worklist, never returned or stored
     while pending:
         node = pending.pop()
-        mapping = as_str_mapping(node)
-        if mapping is not None:
-            if "cache_control" in mapping:
+        node_type = type(node)
+        if node_type is dict:
+            if "cache_control" in node:
                 return True
-            pending.extend(mapping.values())
-        elif _is_list(node):
-            pending.extend(iter_items(node))
+            for child in node.values():
+                child_type = type(child)
+                if child_type is dict or child_type is list:
+                    pending.append(child)
+                elif (
+                    child is None
+                    or child_type is str
+                    or child_type is int
+                    or child_type is float
+                    or child_type is bool
+                    or child_type is tuple
+                ):
+                    continue
+                elif isinstance(child, (dict, list, Mapping)):
+                    pending.append(child)
+        elif node_type is list:
+            for child in node:
+                child_type = type(child)
+                if child_type is dict or child_type is list:
+                    pending.append(child)
+                elif (
+                    child is None
+                    or child_type is str
+                    or child_type is int
+                    or child_type is float
+                    or child_type is bool
+                    or child_type is tuple
+                ):
+                    continue
+                elif isinstance(child, (dict, list, Mapping)):
+                    pending.append(child)
+        elif isinstance(node, (dict, Mapping)):
+            if "cache_control" in node:
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+        elif node is None or node_type is str or node_type is int or node_type is float or node_type is bool or node_type is tuple:
+            continue
     return False
 
 
@@ -78,10 +110,10 @@ def without_cache_control(item: object) -> object:
     skipped when there is nothing to strip, which keeps the object identity the
     pass-through paths rely on and avoids a deep copy on every request.
     """
+    if not isinstance(item, dict) or not _contains_cache_control(item):
+        return item
     from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
 
-    if not _is_plain_dict(item) or not _contains_cache_control(item):
-        return item
     copied: Final = copy.deepcopy(item)
     if isinstance(copied, dict):
         filter_value_from_dict(copied, "cache_control")

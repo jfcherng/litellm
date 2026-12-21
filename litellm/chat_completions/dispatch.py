@@ -53,10 +53,57 @@ _FLAG: Final = AsyncFlag("acompletion", sync=_COMPLETION)
 _PYTHON_ACOMPLETION: Final = _python_acompletion()
 _ACOMPLETION: Final = signature(_PYTHON_ACOMPLETION)
 
+_FastSignature: TypeAlias = tuple[tuple[str, ...], Mapping[str, object]]
+
+
+def _fast_signature(legacy: inspect.Signature) -> _FastSignature | None:
+    required: list[str] = []
+    defaults: dict[str, object] = {}
+    accepts_kwargs = False
+    for name, parameter in legacy.parameters.items():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            accepts_kwargs = True
+            continue
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            continue
+        if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+            return None
+        if parameter.default is inspect.Parameter.empty:
+            required.append(name)
+        else:
+            defaults[name] = parameter.default
+    if not accepts_kwargs:
+        return None
+    return tuple(required), MappingProxyType(defaults)
+
+
+_FAST_COMPLETION: Final = _fast_signature(_COMPLETION)
+_FAST_ACOMPLETION: Final = _fast_signature(_ACOMPLETION)
+
+
+def _fast_signature_for(legacy: inspect.Signature) -> _FastSignature | None:
+    if legacy is _COMPLETION:
+        return _FAST_COMPLETION
+    if legacy is _ACOMPLETION:
+        return _FAST_ACOMPLETION
+    return None
+
 
 def _public_request(
     legacy: inspect.Signature, args: tuple[object, ...], kwargs: Mapping[str, object]
 ) -> NativeCall | None:
+    fast: Final = _fast_signature_for(legacy)
+    if fast is not None and not args:
+        required, defaults = fast
+        for name in required:
+            if name not in kwargs:
+                return None
+        model: Final = kwargs.get("model", defaults.get("model"))
+        if not isinstance(model, str):
+            return None
+        if optional_sequence(kwargs.get("messages", defaults.get("messages"))) is None:
+            return None
+        return NativeCall(args=args, kwargs=kwargs, base=defaults)
     fields: Final = bind(legacy, args, kwargs)
     if fields is None:
         return None
@@ -88,10 +135,11 @@ _FEATURES: Final[detectors.Detectors] = MappingProxyType(
 
 
 def _context(request: NativeCall) -> RouteContext:
+    resolved: Final = request.resolved
     return RouteContext(
         Route.CHAT_COMPLETIONS,
-        provider=optional_str(request.resolved.get("custom_llm_provider")),
-        model=str(request.resolved["model"]),
+        provider=optional_str(resolved.get("custom_llm_provider")),
+        model=str(resolved["model"]),
         features=detectors.detected(_FEATURES, request),
     )
 

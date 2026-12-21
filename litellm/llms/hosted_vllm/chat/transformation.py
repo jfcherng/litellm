@@ -32,7 +32,6 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse
 
-from ....utils import remove_additional_properties, remove_strict_from_schema
 from ...openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
     OpenAIGPTConfig,
@@ -40,6 +39,75 @@ from ...openai.chat.gpt_transformation import (
 
 _THINKING_KEYS: Final = frozenset({"thinking_blocks"})
 _THINKING_AND_REASONING_KEYS: Final = frozenset({"thinking_blocks", "reasoning_content"})
+
+
+_COPY_MISSING: Final = object()
+
+
+def _copy_tool_value_without_schema_keys(value: object, _memo: dict[int, object] | None = None) -> object:
+    """Copy ``value`` while stripping the same schema keys as ``remove_additional_properties`` and
+    ``remove_strict_from_schema``, in one pass instead of deepcopy plus two recursive walks."""
+    if _memo is None:
+        _memo = {}
+    return _copy_tool_value(value, _memo)
+
+
+def _copy_tool_value_list(value: list, memo: dict[int, object]) -> list[object]:
+    obj_id = id(value)
+    cached = memo.get(obj_id, _COPY_MISSING)
+    if cached is not _COPY_MISSING:
+        return cached  # pyright: ignore[reportReturnType]  # a memo hit returns the copy created for this list
+    copied_list: list[object] = []
+    memo[obj_id] = copied_list
+    for item in value:
+        item_type = type(item)
+        if item_type is dict:
+            copied_list.append(_copy_tool_value(item, memo))
+        elif item_type is list:
+            copied_list.append(_copy_tool_value_list(item, memo))
+        elif item is None or item_type is str or item_type is int or item_type is float or item_type is bool:
+            copied_list.append(item)
+        else:
+            copied_list.append(copy.deepcopy(item))
+    return copied_list
+
+
+def _copy_tool_value(value: object, memo: dict[int, object]) -> object:
+    value_type = type(value)
+    if value is None or value_type is str or value_type is int or value_type is float or value_type is bool:
+        return value
+    obj_id = id(value)
+    cached = memo.get(obj_id, _COPY_MISSING)
+    if cached is not _COPY_MISSING:
+        return cached
+    if value_type is dict:
+        copied: dict[object, object] = {}
+        memo[obj_id] = copied
+        for key, item in value.items():
+            if key == "strict" or (item is False and key == "additionalProperties"):
+                continue
+            if type(key) is not str:
+                key = copy.deepcopy(key)
+            item_type = type(item)
+            if item_type is dict:
+                copied[key] = _copy_tool_value(item, memo)
+            elif item_type is list:
+                copied[key] = _copy_tool_value_list(item, memo)
+            elif item is None or item_type is str or item_type is int or item_type is float or item_type is bool:
+                copied[key] = item
+            else:
+                copied[key] = copy.deepcopy(item)
+        return copied
+    if value_type is list:
+        return _copy_tool_value_list(value, memo)
+    if isinstance(value, (dict, list)):
+        from ....utils import remove_additional_properties, remove_strict_from_schema
+
+        copied_container = copy.deepcopy(value)
+        remove_additional_properties(copied_container)
+        remove_strict_from_schema(copied_container)
+        return copied_container
+    return copy.deepcopy(value)
 
 
 def _content_part_type(part: object) -> object:
@@ -190,8 +258,7 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
         }
         _tools = mapped_params.pop("tools", None)
         if _tools is not None:
-            _tools = remove_additional_properties(copy.deepcopy(_tools))  # pyright: ignore[reportArgumentType]  # tools arrive untyped through the bare-dict params
-            _tools = remove_strict_from_schema(_tools)
+            _tools = _copy_tool_value_without_schema_keys(_tools)
             if isinstance(_tools, list):
                 _tools = self._convert_custom_tools_to_function_tools(_tools)
         if _tools is not None:

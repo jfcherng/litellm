@@ -2,6 +2,7 @@ import asyncio
 import copy
 import inspect
 import json
+import math
 import ssl
 from collections.abc import (
     AsyncIterator,
@@ -44,6 +45,11 @@ from httpx._types import FileContent
 from openai.types.file_deleted import FileDeleted
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly
+
+try:
+    import meteorjson as _meteorjson
+except ImportError:  # pragma: no cover - optional speed-up; proxy images always install it
+    _meteorjson = None
 
 import litellm
 import litellm.litellm_core_utils
@@ -188,7 +194,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     header_value,
 )
-from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, aiter_sse_payload_lines, iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -1060,6 +1066,51 @@ def _merge_messages_header_sources(*sources: _HeaderItems | None) -> Mapping[str
     )
 
 
+def _is_plain_json_for_fast_encoder(value: object) -> bool:
+    """Whether ``value`` is plain JSON (exact builtin types, str keys, finite floats).
+
+    meteorjson diverges from stdlib json.dumps on inputs that are valid Python but not
+    plain JSON: it writes NaN/Infinity as ``null`` and encodes datetimes as ISO strings.
+    Only exact builtin JSON types are accepted here; everything else (NaN/Infinity,
+    non-str keys, datetimes, decimals, custom objects, subclasses, ...) takes the
+    stdlib fallback so values and raised errors stay identical to json.dumps.
+    Oversized ints and lone surrogates are rejected by meteorjson itself and caught
+    in ``_dumps_json_request_body``.
+    """
+    value_type: Final = type(value)
+    if value_type is str or value_type is int or value_type is bool or value is None:
+        return True
+    if value_type is float:
+        return math.isfinite(cast(float, value))
+    if value_type is list or value_type is tuple:
+        for item in cast("Sequence[object]", value):
+            if not _is_plain_json_for_fast_encoder(item):
+                return False
+        return True
+    if value_type is dict:
+        for key, item in cast("dict[object, object]", value).items():
+            if type(key) is not str or not _is_plain_json_for_fast_encoder(item):
+                return False
+        return True
+    return False
+
+
+def _dumps_json_request_body(data: Mapping[str, object]) -> str | bytes:
+    """Serialize an outgoing provider request body with stdlib json.dumps semantics.
+
+    meteorjson is ~4x faster than stdlib json.dumps on large long-context request bodies
+    and returns compact UTF-8 bytes (standard-equivalent JSON). Payloads meteorjson
+    cannot encode identically fall back to json.dumps so errors and values are unchanged.
+    """
+    if _meteorjson is not None:
+        try:
+            if _is_plain_json_for_fast_encoder(data):
+                return cast(bytes, _meteorjson.dumps(data))
+        except Exception:
+            pass
+    return json.dumps(data)
+
+
 class BaseLLMHTTPHandler:
     async def _make_common_async_call(
         self,
@@ -1083,7 +1134,7 @@ class BaseLLMHTTPHandler:
                 response = await async_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(data)),
+                    data=(signed_json_body if signed_json_body is not None else _dumps_json_request_body(data)),
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -1133,7 +1184,7 @@ class BaseLLMHTTPHandler:
                 response = sync_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(data)),
+                    data=(signed_json_body if signed_json_body is not None else _dumps_json_request_body(data)),
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -1700,7 +1751,7 @@ class BaseLLMHTTPHandler:
             completion_stream: object = MockResponseIterator(model_response=model_response, json_mode=json_mode)
         else:
             completion_stream = provider_config.get_model_response_iterator_for_request(
-                streaming_response=aiter_sse_lines(response.aiter_text()),
+                streaming_response=aiter_sse_payload_lines(response.aiter_text()),
                 sync_stream=False,
                 json_mode=json_mode,
                 optional_params=_OPTIONAL_PARAMS.validate_python(optional_params),
@@ -1844,7 +1895,7 @@ class BaseLLMHTTPHandler:
                 response = sync_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=json.dumps(data),
+                    data=_dumps_json_request_body(data),
                     timeout=timeout,
                 )
         except Exception as e:
@@ -1991,7 +2042,7 @@ class BaseLLMHTTPHandler:
             response: Final = sync_httpx_client.post(
                 url=api_base,
                 headers=headers,
-                data=json.dumps(data),
+                data=_dumps_json_request_body(data),
                 timeout=timeout,
             )
         except Exception as e:
@@ -2031,7 +2082,7 @@ class BaseLLMHTTPHandler:
             response: Final = await async_httpx_client.post(
                 url=api_base,
                 headers=headers,
-                data=json.dumps(request_data),
+                data=_dumps_json_request_body(request_data),
                 timeout=timeout,
                 logging_obj=logging_obj,
             )
@@ -4545,7 +4596,7 @@ class BaseLLMHTTPHandler:
                         **headers,
                         **transformed_request["initial_request"]["headers"],
                     },
-                    data=json.dumps(transformed_request["initial_request"]["data"]),
+                    data=_dumps_json_request_body(transformed_request["initial_request"]["data"]),
                     timeout=timeout,
                 )
 
@@ -4749,7 +4800,7 @@ class BaseLLMHTTPHandler:
                         **headers,
                         **transformed_request["initial_request"]["headers"],
                     },
-                    data=json.dumps(transformed_request["initial_request"]["data"]),
+                    data=_dumps_json_request_body(transformed_request["initial_request"]["data"]),
                     timeout=timeout,
                 )
 

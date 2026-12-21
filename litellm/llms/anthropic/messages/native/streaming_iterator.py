@@ -191,10 +191,24 @@ def _decoded_sse_data_line(line: bytes) -> object | None:
     return loads_json_object(line[len(b"data:") :])
 
 
+_EVENT_TYPE_BYTES: Final = {
+    "error": b"error",
+    "message_delta": b"message_delta",
+    "message_start": b"message_start",
+    "content_block_start": b"content_block_start",
+    "content_block_stop": b"content_block_stop",
+    "message_stop": b"message_stop",
+    "ping": b"ping",
+}
+
+
 def _anthropic_event_payload(chunk: object, event_type: str) -> Mapping[str, object] | None:
     if isinstance(chunk, dict):
         return chunk if chunk.get("type") == event_type else None
     if isinstance(chunk, (bytes, bytearray)):
+        encoded_type = _EVENT_TYPE_BYTES.get(event_type) or event_type.encode()
+        if encoded_type not in chunk:
+            return None
         decoded_lines: Final = (_decoded_sse_data_line(line) for line in chunk.splitlines())
         return next(
             (
@@ -552,6 +566,25 @@ async def sse_frames_by_read(stream: AsyncIterator[bytes]) -> AsyncGenerator[tup
                     open_frame.clear()
                 yield (chunk,)
                 continue
+            if not open_frame:
+                length = len(chunk)
+                if (
+                    length >= 2
+                    and chunk[length - 2] == 10
+                    and chunk[length - 1] == 10
+                    and chunk.find(b"\n\n") == length - 2
+                    and b"\r\n\r\n" not in chunk
+                ):
+                    yield (chunk if isinstance(chunk, bytes) else bytes(chunk),)
+                    continue
+                if (
+                    length >= 4
+                    and chunk[length - 4 :] == b"\r\n\r\n"
+                    and chunk.find(b"\r\n\r\n") == length - 4
+                    and b"\n\n" not in chunk
+                ):
+                    yield (chunk if isinstance(chunk, bytes) else bytes(chunk),)
+                    continue
             scan_from = max(len(open_frame) - _SSE_TERMINATOR_OVERLAP, 0)
             open_frame.extend(chunk)
             if not _ends_a_frame(open_frame, scan_from):

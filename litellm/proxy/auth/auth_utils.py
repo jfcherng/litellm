@@ -1497,9 +1497,8 @@ def get_request_route(request: Request) -> str:
         scope: Final = request.scope
         if not isinstance(scope, dict):
             return str(request.url.path)
-        scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
-        raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))).rstrip("/")
+        raw_path: Final[str] = str(scope.get("path", request.url.path))
+        root_path: Final[str] = str(scope.get("app_root_path", scope.get("root_path", ""))).rstrip("/")
         if not isinstance(raw_path, str):
             return str(request.url.path)
         # Strip root_path only when it matches whole path segments — guarding
@@ -1534,6 +1533,21 @@ def get_request_route_template(request: Request) -> str | None:
     except Exception as e:
         verbose_proxy_logger.debug("error on get_request_route_template: %s", e)
         return None
+
+
+@lru_cache(maxsize=512)
+def _route_model_routing_sources(route: str) -> tuple[bool, bool, bool, bool, bool, bool, bool]:
+    """Route-marker membership flags for ``_extract_model_candidates_from_request`` (same tests as the helper)."""
+    normalized: Final = route.lower()
+    return (
+        any(marker in normalized for marker in _MODEL_ROUTING_ROUTE_MARKERS),
+        any(marker in normalized for marker in _MODEL_ROUTING_HEADER_OR_QUERY_ROUTE_MARKERS),
+        any(marker in normalized for marker in _MODEL_ROUTING_QUERY_TARGET_MODEL_ROUTE_MARKERS),
+        any(marker in normalized for marker in _MODEL_ROUTING_BODY_TARGET_MODEL_ROUTE_MARKERS),
+        any(marker in normalized for marker in _MODEL_ROUTING_COMPLETION_MODEL_ROUTE_MARKERS),
+        any(marker in normalized for marker in _INTERACTION_BY_ID_ROUTE_MARKERS),
+        any(marker in normalized for marker in _MODEL_ROUTING_SESSION_MODEL_ROUTE_MARKERS),
+    )
 
 
 @lru_cache(maxsize=256)
@@ -2689,8 +2703,21 @@ _MODEL_ROUTING_ID_FIELDS: Final = (
 def _append_model_candidates(candidates: list[str], value: object) -> None:
     if value is None:
         return
-
-    values: Final[tuple[object, ...]] = tuple(value) if isinstance(value, (list, tuple, set)) else (value,)
+    if type(value) is str:
+        if "," in value:
+            for model in value.split(","):
+                stripped: Final = model.strip()
+                if stripped:
+                    candidates.append(stripped)
+        else:
+            stripped: Final = value.strip()
+            if stripped:
+                candidates.append(stripped)
+        return
+    if isinstance(value, (list, tuple, set)):
+        values: Final[tuple[object, ...]] = tuple(value)
+    else:
+        values = (value,)
     for item in values:
         if item is None:
             continue
@@ -2702,6 +2729,8 @@ def _append_model_candidates(candidates: list[str], value: object) -> None:
 
 
 def _dedupe_model_candidates(candidates: Collection[str]) -> list[str]:
+    if len(candidates) <= 1:
+        return list(candidates)
     deduped: Final[list[str]] = []
     for model in candidates:
         if model not in deduped:
@@ -2901,20 +2930,15 @@ def _extract_model_candidates_from_request(
         prediction_models: Final = _cache_prediction_model_candidates(request_data, llm_router, team_id)  # pyright: ignore[reportUnknownArgumentType]  # the typed reader validates each deployment ID from this legacy payload
         return _dedupe_model_candidates(prediction_models)
     candidates: Final[list[str]] = []
-    uses_model_routing_sources: Final = _route_uses_model_routing_sources(route=route)
-    uses_header_or_query_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_HEADER_OR_QUERY_ROUTE_MARKERS
-    )
-    uses_query_target_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_QUERY_TARGET_MODEL_ROUTE_MARKERS
-    )
-    uses_body_target_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_BODY_TARGET_MODEL_ROUTE_MARKERS
-    )
-    uses_completion_model_sources: Final = _route_matches_any_marker(
-        route=route, markers=_MODEL_ROUTING_COMPLETION_MODEL_ROUTE_MARKERS
-    )
-    selects_by_interaction_id: Final = _route_matches_any_marker(route=route, markers=_INTERACTION_BY_ID_ROUTE_MARKERS)
+    (
+        uses_model_routing_sources,
+        uses_header_or_query_model_sources,
+        uses_query_target_model_sources,
+        uses_body_target_model_sources,
+        uses_completion_model_sources,
+        selects_by_interaction_id,
+        uses_session_model_sources,
+    ) = _route_model_routing_sources(route)
 
     body_model: Final = request_data.get("model")
     _append_model_candidates(
@@ -2925,7 +2949,7 @@ def _extract_model_candidates_from_request(
     )
     if uses_body_target_model_sources or not body_model:
         _append_model_candidates(candidates, request_data.get("target_model_names"))
-    if _route_matches_any_marker(route=route, markers=_MODEL_ROUTING_SESSION_MODEL_ROUTE_MARKERS):
+    if uses_session_model_sources:
         session: Final = request_data.get("session")
         if isinstance(session, Mapping):
             _append_model_candidates(candidates, session.get("model"))
@@ -3090,13 +3114,20 @@ def google_native_path_model(request: Request, route: str) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
-def _handler_selected_model(
-    route: str, request_data: Mapping[str, object], path_params: Mapping[str, object] | None
-) -> str | None:
-    selection: Final[tuple[re.Match[str], str, _HandlerModelKind] | None] = next(
+@lru_cache(maxsize=256)
+def _handler_model_route_selection(
+    route: str,
+) -> tuple[re.Match[str], str, _HandlerModelKind] | None:
+    return next(
         ((match, name, kind) for pattern, name, kind in _HANDLER_MODEL_ROUTES if (match := pattern.match(route))),
         None,
     )
+
+
+def _handler_selected_model(
+    route: str, request_data: Mapping[str, object], path_params: Mapping[str, object] | None
+) -> str | None:
+    selection: Final = _handler_model_route_selection(route)
     if selection is None:
         return None
     from litellm.proxy.proxy_server import general_settings_view, user_model_view

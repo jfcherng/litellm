@@ -23,6 +23,7 @@ from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, REDACTED_BY_LITE
 from litellm.integrations._types.open_inference import ErrorAttributes
 from litellm.integrations.arize import _utils
 from litellm.integrations.langfuse.langfuse_otel_attributes import (
+    _SKIP_SET_MESSAGES,
     LangfuseLLMObsOTELAttributes,
     serialize_langfuse_datetime,
 )
@@ -324,7 +325,11 @@ class LangfuseOtelLogger(OpenTelemetry):
         Uses the same attribute setting logic as Arize Phoenix for consistency.
         """
 
-        _utils.set_attributes(span, kwargs, response_obj, LangfuseLLMObsOTELAttributes)
+        messages_skip_token = _SKIP_SET_MESSAGES.set(True)
+        try:
+            _utils.set_attributes(span, kwargs, response_obj, LangfuseLLMObsOTELAttributes)
+        finally:
+            _SKIP_SET_MESSAGES.reset(messages_skip_token)
         span.set_attribute("langfuse.observation.type", "generation")
 
         #########################################################
@@ -452,8 +457,8 @@ class LangfuseOtelLogger(OpenTelemetry):
         values (lists/dicts) are serialised to JSON strings for OTEL
         compatibility.
         """
+        from litellm.integrations._safe_dumps_cache import cached_safe_dumps
         from litellm.integrations.arize._utils import safe_set_attribute
-        from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
         dynamic_params: Final = as_str_mapping(kwargs.get("standard_callback_dynamic_params"))
         langfuse_environment: Final = (
@@ -472,7 +477,9 @@ class LangfuseOtelLogger(OpenTelemetry):
         joins_existing_trace: Final = metadata.get("existing_trace_id") is not None or not _starts_its_own_trace(
             span, kwargs
         )
-        input_json: Final = safe_dumps(kwargs.get("messages")) if kwargs.get("messages") else None
+        input_json: Final = (
+            cached_safe_dumps(kwargs.get("messages"), "langfuse.messages") if kwargs.get("messages") else None
+        )
         if input_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_INPUT.value, input_json)
 

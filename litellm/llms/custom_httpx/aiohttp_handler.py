@@ -24,7 +24,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     get_ssl_configuration,
 )
-from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, aiter_sse_payload_lines, iter_sse_lines
 from litellm.types.llms.openai import AllMessageValues, FileTypes
 from litellm.types.utils import HttpHandlerRequestFields, ImageResponse, LlmProviders
 from litellm.utils import CustomStreamWrapper, ModelResponse, ProviderConfigManager
@@ -354,7 +354,7 @@ class BaseLLMAIOHTTPHandler:
             stream=True,
         )
         chunks: Final = provider_config.get_model_response_iterator(
-            streaming_response=aiter_sse_lines(_aiter_text_then_close(response)), sync_stream=False
+            streaming_response=aiter_sse_payload_lines(_aiter_text_then_close(response)), sync_stream=False
         )
         if not isinstance(chunks, _AsyncChunks):
             response.close()

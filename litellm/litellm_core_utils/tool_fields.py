@@ -293,7 +293,43 @@ def first_validation_error(e: ValidationError, prefix: tuple[str | int, ...] = (
     return f"{'.'.join(str(part) for part in (*prefix, *error['loc']))}: {error['msg']}"
 
 
+def _schema_value_ok(value: object) -> bool:
+    """Whether a `_Schema` field value passes `_ToolEntry` without needing pydantic: falsy values
+    become None, exact str-keyed dicts pass as-is; anything else (including JSON strings) falls
+    back to the TypeAdapter so parsing/errors stay identical."""
+    if not value:
+        return True
+    if type(value) is dict:
+        for key in value:
+            if type(key) is not str:
+                return False
+        return True
+    return False
+
+
 def _tool_entry_error(index: int, entry: object) -> str | None:
+    if type(entry) is dict:
+        ok = True
+        if "function" in entry:
+            function = entry["function"]
+            if function is not None:
+                if type(function) is not dict or (
+                    "parameters" in function and not _schema_value_ok(function["parameters"])
+                ):
+                    ok = False
+        if ok and "parameters" in entry and not _schema_value_ok(entry["parameters"]):
+            ok = False
+        if ok and "input_schema" in entry and not _schema_value_ok(entry["input_schema"]):
+            ok = False
+        if ok and "vector_store_ids" in entry:
+            vector_store_ids = entry["vector_store_ids"]
+            if vector_store_ids is not None and (
+                type(vector_store_ids) is not list
+                or any(type(item) is not str for item in vector_store_ids)
+            ):
+                ok = False
+        if ok:
+            return None
     try:
         _TOOL_ENTRY.validate_python(entry, strict=True)
     except ValidationError as e:
@@ -309,15 +345,26 @@ def _malformed_tools(data: Mapping[str, object]) -> MalformedField | None:
     tools: Final = data.get("tools")
     if tools is None:
         return None
-    try:
-        entries: Final = _TOOLS.validate_python(tools)
-    except ValidationError as e:
-        return MalformedField("tools", first_validation_error(e, prefix=("tools",)), _without_tool_fields)
-    entry_errors: Final = tuple(_tool_entry_error(index, entry) for index, entry in enumerate(entries))
-    first_error: Final = next((error for error in entry_errors if error is not None), None)
+    if type(tools) is list:
+        entries: Final = tools
+    else:
+        try:
+            entries = _TOOLS.validate_python(tools)
+        except ValidationError as e:
+            return MalformedField("tools", first_validation_error(e, prefix=("tools",)), _without_tool_fields)
+    first_error: str | None = None
+    bad_indices: set[int] | None = None
+    for index, entry in enumerate(entries):
+        entry_error: Final = _tool_entry_error(index, entry)
+        if entry_error is not None:
+            if first_error is None:
+                first_error = entry_error
+                bad_indices = {index}
+            else:
+                bad_indices.add(index)  # pyright: ignore[reportOptionalMemberAccess]  # set with first_error
     if first_error is None:
         return None
-    kept: Final = [entry for entry, error in zip(entries, entry_errors) if error is None]
+    kept: Final = [entry for index, entry in enumerate(entries) if bad_indices is None or index not in bad_indices]
     return MalformedField(
         "tools", first_error, lambda fields: {**fields, "tools": kept} if kept else _without_tool_fields(fields)
     )
@@ -328,6 +375,8 @@ def _without_web_search_options(data: Mapping[str, object]) -> Mapping[str, obje
 
 
 def _malformed_web_search_options(data: Mapping[str, object]) -> MalformedField | None:
+    if data.get("web_search_options") is None:
+        return None
     try:
         _WEB_SEARCH_OPTIONS.validate_python(data.get("web_search_options"))
     except ValidationError as e:

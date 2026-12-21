@@ -60,7 +60,11 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.base_llm.base_model_iterator import (
+    PARSED_CHUNK_PRIVATE_KEY,
+    PARSED_PLAIN_DELTA_MARKER,
+    BaseModelResponseIterator,
+)
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
     hoist_developer_messages_into_leading_system_message,
@@ -173,6 +177,9 @@ class _ModelResponseStreamFields(TypedDict, total=False, extra_items=object):
     pass
 
 
+_PLAIN_CHOICE_KEYS: Final = frozenset({"index", "delta", "finish_reason", "logprobs"})
+
+
 class _SupportsGetWithDefault(Protocol):
     def get(self, key: str, default: str, /) -> object: ...
 
@@ -206,8 +213,13 @@ def _claude_messages_within_cache_control_cap(
 
 
 def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | None:
+    raw_extra_body: Final = optional_params.get("extra_body")
+    if raw_extra_body is None:
+        return None
+    if type(raw_extra_body) is dict:
+        return raw_extra_body.get("prompt_cache_options")
     try:
-        extra_body: Final = _OBJECT_MAPPING.validate_python(optional_params.get("extra_body"))
+        extra_body: Final = _OBJECT_MAPPING.validate_python(raw_extra_body)
     except ValidationError:
         return None
     return extra_body.get("prompt_cache_options")
@@ -322,6 +334,20 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         top_p: int | None = None,
         response_format: Mapping[str, object] | None = None,
     ) -> None:
+        if (
+            frequency_penalty is None
+            and function_call is None
+            and functions is None
+            and logit_bias is None
+            and max_tokens is None
+            and n is None
+            and presence_penalty is None
+            and stop is None
+            and temperature is None
+            and top_p is None
+            and response_format is None
+        ):
+            return
         locals_: Final[Mapping[str, object]] = dict(locals())
         for key, value in locals_.items():
             if key != "self" and value is not None:
@@ -1210,22 +1236,56 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         try:
-            error_details: Final = self._extract_error_from_chunk(chunk)
-            if error_details is not None:
-                error_message, error_status_code = error_details
-                raise RelayOnlyBodyOpenAIError(
-                    status_code=error_status_code,
-                    message=error_message,
-                    body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
-                )
+            if chunk.get("error"):
+                error_details: Final = self._extract_error_from_chunk(chunk)
+                if error_details is not None:
+                    error_message, error_status_code = error_details
+                    raise RelayOnlyBodyOpenAIError(
+                        status_code=error_status_code,
+                        message=error_message,
+                        body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
+                    )
             raw_choices: Final = chunk.get("choices") or []
-            if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):
+            abort = False
+            if type(raw_choices) is list:
+                plain_choices = True
+                for choice in raw_choices:
+                    if type(choice) is dict:
+                        if choice.get("finish_reason") == "abort":
+                            abort = True
+                            break
+                    else:
+                        plain_choices = False
+                        break
+                if not plain_choices:
+                    abort = any(
+                        choice.get("finish_reason") == "abort"
+                        for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)
+                    )
+            else:
+                abort = any(
+                    choice.get("finish_reason") == "abort"
+                    for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)
+                )
+            if abort:
                 raise OpenAIError(
                     status_code=500,
                     message="Upstream generation aborted (finish_reason=abort)",
                 )
-            choices: Final = self._map_reasoning_to_reasoning_content(raw_choices)
-            fingerprint: Final = _OBJECT_MAPPING.validate_python(chunk).get("system_fingerprint")
+            choices: Final = raw_choices
+            if type(raw_choices) is list and raw_choices:
+                for choice in raw_choices:
+                    if type(choice) is not dict:
+                        choices = self._map_reasoning_to_reasoning_content(raw_choices)
+                        break
+                    if "delta" in choice:
+                        choice_delta = choice["delta"]
+                        if type(choice_delta) is not dict or "reasoning" in choice_delta:
+                            choices = self._map_reasoning_to_reasoning_content(raw_choices)
+                            break
+            elif type(raw_choices) is not list:
+                choices = self._map_reasoning_to_reasoning_content(raw_choices)
+            fingerprint: Final = chunk.get("system_fingerprint")
 
             kwargs: Final[dict[str, object]] = {
                 "id": chunk.get("id"),
@@ -1234,17 +1294,62 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
                 "created": chunk.get("created"),
                 "model": chunk.get("model"),
                 "choices": choices,
-                **{
-                    field: chunk[field]
-                    for field in self.passthrough_top_level_fields
-                    if field in chunk and chunk[field] is not None
-                },
             }
-            if "usage" in chunk and chunk["usage"] is not None:
-                kwargs["usage"] = chunk["usage"]
+            for field in self.passthrough_top_level_fields:
+                pass_through_value: Final = chunk.get(field)
+                if pass_through_value is not None:
+                    kwargs[field] = pass_through_value
+            usage_value: Final = chunk.get("usage")
+            if usage_value is not None:
+                kwargs["usage"] = usage_value
             service_tier: Final = chunk.get("service_tier")
             if isinstance(service_tier, str) and service_tier:
                 kwargs["service_tier"] = service_tier
-            return ModelResponseStream(**_ModelResponseStreamFields(**kwargs))
+            plain_delta_chunk = False
+            if (
+                type(raw_choices) is list
+                and len(raw_choices) == 1
+                and choices is raw_choices
+                and len(kwargs) == 6
+                and "usage" not in kwargs
+                and "service_tier" not in kwargs
+            ):
+                plain_choice = raw_choices[0]
+                if type(plain_choice) is dict and plain_choice.keys() <= _PLAIN_CHOICE_KEYS:
+                    plain_delta = plain_choice.get("delta")
+                    if (
+                        type(plain_delta) is dict
+                        and len(plain_delta) <= 2
+                        and "content" in plain_delta
+                        and (len(plain_delta) == 1 or (len(plain_delta) == 2 and "role" in plain_delta))
+                        and plain_choice.get("finish_reason") is None
+                        and plain_choice.get("logprobs") is None
+                    ):
+                        plain_content = plain_delta["content"]
+                        plain_role = plain_delta.get("role")
+                        plain_index = plain_choice.get("index")
+                        plain_id = kwargs["id"]
+                        plain_created = kwargs["created"]
+                        plain_model = kwargs["model"]
+                        plain_fingerprint = kwargs["system_fingerprint"]
+                        plain_delta_chunk = (
+                            type(plain_content) is str
+                            and bool(plain_content)
+                            and (plain_role is None or type(plain_role) is str)
+                            and (plain_index is None or type(plain_index) is int)
+                            and type(plain_id) is str
+                            and bool(plain_id)
+                            and not plain_id.isspace()
+                            and (plain_created is None or type(plain_created) is int)
+                            and (plain_model is None or type(plain_model) is str)
+                            and (plain_fingerprint is None or type(plain_fingerprint) is str)
+                            and plain_fingerprint != "fp_ollama"
+                        )
+            processed: Final = ModelResponseStream(**kwargs)
+            if plain_delta_chunk:
+                private: Final = processed.__pydantic_private__
+                if type(private) is dict:
+                    private[PARSED_CHUNK_PRIVATE_KEY] = PARSED_PLAIN_DELTA_MARKER
+            return processed
         except Exception as e:
             raise e

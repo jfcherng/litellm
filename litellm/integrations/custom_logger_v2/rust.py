@@ -195,11 +195,22 @@ class RustLogger(CustomLoggerV2):
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:
-        fields: Final = {
-            field.value: self.projections.get(field, _plain)(value)
-            for field in reads
-            if (value := getattr(view, field.value, _ABSENT)) is not _ABSENT
-        }
+        from litellm.integrations.custom_logger_v2.enforcement import FieldView
+
+        fields: dict[str, object]
+        if type(view) is FieldView:
+            raw_fields: Final = view._fields
+            fields = {
+                field.value: self.projections.get(field, _plain)(value)
+                for field in reads
+                if (value := raw_fields.get(field, _ABSENT)) is not _ABSENT
+            }
+        else:
+            fields = {
+                field.value: self.projections.get(field, _plain)(value)
+                for field in reads
+                if (value := getattr(view, field.value, _ABSENT)) is not _ABSENT
+            }
         call: Final = None if ctx.call is None else asdict(ctx.call)
         state: Final = ctx.state.handle if isinstance(ctx.state, RustState) else None
         return verdict(await self._handled(hook, fields, call, state))

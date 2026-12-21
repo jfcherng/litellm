@@ -36,6 +36,133 @@ def _bounded(value: float | None, integer_limit: int | None) -> float | None:
     return max(-integer_limit, min(integer_limit, value))
 
 
+_MAX_DEPTH_EXCEEDED: Final = "MaxDepthExceeded"
+_CIRCULAR_REFERENCE: Final = "CircularReference Detected"
+
+
+def _serialize_plain(obj: object, seen: set[int], depth: int, max_depth: int) -> object:
+    """``_serialize`` specialized for the no-transform, default-option case.
+
+    Primitives are handled inline by container loops so the common JSON tree
+    needs one Python call per container instead of one per leaf.
+    """
+    if depth > max_depth:
+        return _MAX_DEPTH_EXCEEDED
+    obj_type: Final = type(obj)
+    if obj_type is str:
+        return obj.replace("\x00", "") if "\x00" in obj else obj
+    if obj_type is int or obj_type is float or obj_type is bool or obj is None:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace("\x00", "") if "\x00" in obj else obj
+    if isinstance(obj, (int, float, bool)):
+        return obj
+    obj_id: Final = id(obj)
+    if obj_id in seen:
+        return _CIRCULAR_REFERENCE
+    seen.add(obj_id)
+    next_depth: Final = depth + 1
+    if isinstance(obj, dict):
+        if next_depth > max_depth:
+            mapping_result: dict[str, object] = {
+                (k.replace("\x00", "") if "\x00" in k else k): _MAX_DEPTH_EXCEEDED
+                for k in obj
+                if isinstance(k, str)
+            }
+        else:
+            mapping_result = {}
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    continue
+                clean_k: Final = k.replace("\x00", "") if "\x00" in k else k
+                value_type: Final = type(v)
+                if value_type is int or value_type is float or value_type is bool or v is None:
+                    mapping_result[clean_k] = v
+                elif value_type is str:
+                    mapping_result[clean_k] = v.replace("\x00", "") if "\x00" in v else v
+                elif isinstance(v, (int, float, bool)):
+                    mapping_result[clean_k] = v
+                elif isinstance(v, str):
+                    mapping_result[clean_k] = v.replace("\x00", "") if "\x00" in v else v
+                else:
+                    mapping_result[clean_k] = _serialize_plain(v, seen, next_depth, max_depth)
+        seen.remove(obj_id)
+        return mapping_result
+    if isinstance(obj, list):
+        if next_depth > max_depth:
+            list_result: list[object] = [_MAX_DEPTH_EXCEEDED] * len(obj)
+        else:
+            list_result = []
+            append: Final = list_result.append
+            for item in obj:
+                item_type: Final = type(item)
+                if item_type is int or item_type is float or item_type is bool or item is None:
+                    append(item)
+                elif item_type is str:
+                    append(item.replace("\x00", "") if "\x00" in item else item)
+                elif isinstance(item, (int, float, bool)):
+                    append(item)
+                elif isinstance(item, str):
+                    append(item.replace("\x00", "") if "\x00" in item else item)
+                else:
+                    append(_serialize_plain(item, seen, next_depth, max_depth))
+        seen.remove(obj_id)
+        return list_result
+    if isinstance(obj, tuple):
+        if next_depth > max_depth:
+            tuple_result: tuple[object, ...] = (_MAX_DEPTH_EXCEEDED,) * len(obj)
+        else:
+            tuple_items: list[object] = []
+            append = tuple_items.append
+            for item in obj:
+                item_type: Final = type(item)
+                if item_type is int or item_type is float or item_type is bool or item is None:
+                    append(item)
+                elif item_type is str:
+                    append(item.replace("\x00", "") if "\x00" in item else item)
+                elif isinstance(item, (int, float, bool)):
+                    append(item)
+                elif isinstance(item, str):
+                    append(item.replace("\x00", "") if "\x00" in item else item)
+                else:
+                    append(_serialize_plain(item, seen, next_depth, max_depth))
+            tuple_result = tuple(tuple_items)
+        seen.remove(obj_id)
+        return tuple_result
+    if isinstance(obj, set):
+        if next_depth > max_depth:
+            members: list[object] = [_MAX_DEPTH_EXCEEDED] * len(obj)
+        else:
+            members = []
+            append = members.append
+            for item in obj:
+                item_type: Final = type(item)
+                if item_type is int or item_type is float or item_type is bool or item is None:
+                    append(item)
+                elif item_type is str:
+                    append(item.replace("\x00", "") if "\x00" in item else item)
+                elif isinstance(item, (int, float, bool)):
+                    append(item)
+                elif isinstance(item, str):
+                    append(item.replace("\x00", "") if "\x00" in item else item)
+                else:
+                    append(_serialize_plain(item, seen, next_depth, max_depth))
+        present: Final = sorted(_orderable(member) for member in members if member is not None)
+        set_result: Final = present + [None] * members.count(None)
+        seen.remove(obj_id)
+        return set_result
+    if isinstance(obj, BaseModel):
+        dumped: Final = obj.model_dump()
+        model_result: Final = _serialize_plain(dumped, seen, next_depth, max_depth)
+        seen.remove(obj_id)
+        return model_result
+    # Fall back to string conversion for non-serializable objects.
+    try:
+        return strip_null_bytes(str(obj))
+    except Exception:
+        return UNSERIALIZABLE_OBJECT
+
+
 def safe_json_structure(
     data: object,
     max_depth: int = DEFAULT_MAX_RECURSE_DEPTH,
@@ -57,6 +184,8 @@ def safe_json_structure(
     was reached under, so callers can rewrite values without touching structure.
     key is the mapping key data itself was reached under, when the caller has one.
     """
+    if value_transform is None and not non_finite_as_null and integer_limit is None:
+        return _serialize_plain(data, set(), 0, max_depth)
 
     def _transform(key: str | None, value: str) -> str:
         return value if value_transform is None else value_transform(key, value)
@@ -113,6 +242,86 @@ def safe_json_structure(
     return _serialize(data, set(), 0, key)
 
 
+def _plain_is_clean(obj: object, seen: set[int], depth: int, max_depth: int) -> bool:
+    """True when ``_serialize_plain(obj)`` would carry the same JSON values unchanged."""
+    if depth > max_depth:
+        return False
+    obj_type: Final = type(obj)
+    if obj_type is str:
+        return "\x00" not in obj
+    if obj_type is int or obj_type is float or obj_type is bool or obj is None:
+        return True
+    if isinstance(obj, (str, int, float, bool)):
+        return False
+    obj_id: Final = id(obj)
+    if obj_id in seen:
+        return False
+    if isinstance(obj, dict):
+        if not obj:
+            return True
+        if depth + 1 > max_depth:
+            return False
+        seen.add(obj_id)
+        clean = True
+        for key, value in obj.items():
+            if type(key) is not str or "\x00" in key:
+                clean = False
+                break
+            value_type: Final = type(value)
+            if value_type is str:
+                if "\x00" in value:
+                    clean = False
+                    break
+            elif value_type is int or value_type is float or value_type is bool or value is None:
+                continue
+            elif not _plain_is_clean(value, seen, depth + 1, max_depth):
+                clean = False
+                break
+        seen.remove(obj_id)
+        return clean
+    if isinstance(obj, list):
+        if not obj:
+            return True
+        if depth + 1 > max_depth:
+            return False
+        seen.add(obj_id)
+        clean = True
+        for item in obj:
+            item_type: Final = type(item)
+            if item_type is str:
+                if "\x00" in item:
+                    clean = False
+                    break
+            elif item_type is int or item_type is float or item_type is bool or item is None:
+                continue
+            elif not _plain_is_clean(item, seen, depth + 1, max_depth):
+                clean = False
+                break
+        seen.remove(obj_id)
+        return clean
+    if isinstance(obj, tuple):
+        if not obj:
+            return True
+        if depth + 1 > max_depth:
+            return False
+        seen.add(obj_id)
+        clean = True
+        for item in obj:
+            item_type: Final = type(item)
+            if item_type is str:
+                if "\x00" in item:
+                    clean = False
+                    break
+            elif item_type is int or item_type is float or item_type is bool or item is None:
+                continue
+            elif not _plain_is_clean(item, seen, depth + 1, max_depth):
+                clean = False
+                break
+        seen.remove(obj_id)
+        return clean
+    return False
+
+
 def safe_dumps(
     data: object,
     max_depth: int = DEFAULT_MAX_RECURSE_DEPTH,
@@ -121,6 +330,8 @@ def safe_dumps(
     non_finite_as_null: bool = False,
 ) -> str:
     """Serialize data to JSON text through safe_json_structure."""
+    if value_transform is None and not non_finite_as_null and _plain_is_clean(data, set(), 0, max_depth):
+        return json.dumps(data, default=str)
     return json.dumps(
         safe_json_structure(data, max_depth, value_transform, non_finite_as_null=non_finite_as_null), default=str
     )

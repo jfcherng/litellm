@@ -464,6 +464,8 @@ class _AnthropicStreamUsage:
     def observe(self, chunk: object) -> None:
         if not isinstance(chunk, (bytes, bytearray)):
             return
+        if not self._open_line and b'"usage"' not in chunk and chunk.endswith(b"\n"):
+            return
         *lines, self._open_line = (self._open_line + bytes(chunk)).split(b"\n")
         for line in lines:
             if line.startswith(b"data:") and b'"usage"' in line:
@@ -1540,6 +1542,9 @@ async def _whole_frames_by_read(source: AsyncIterator[bytes]) -> AsyncGenerator[
     reads: Final = sse_frames_by_read(source)
     try:
         async for frames in reads:
+            if len(frames) == 1:
+                yield frames[0]
+                continue
             for run in _message_start_apart(frames):
                 yield run
     finally:
@@ -1559,11 +1564,11 @@ def _anthropic_stream_reads(
 
 
 def _goes_out_live_while_held(chunk: object, holding: bool, message_start_live: bool, nothing_held: bool) -> bool:
-    from litellm.llms.anthropic.messages.native.streaming_iterator import is_anthropic_ping_chunk
-
     if not holding:
         return False
     if not message_start_live:
+        from litellm.llms.anthropic.messages.native.streaming_iterator import is_anthropic_ping_chunk
+
         return is_anthropic_ping_chunk(chunk)
     return _is_keepalive_frame(chunk) or (nothing_held and _is_whole_message_start(chunk))
 
@@ -1622,10 +1627,10 @@ def _stream_fallback_error_for_raised(
 
 
 def _stream_commits_now(chunk: object, has_generated_content: bool, buffered_chunk_count: int) -> bool:
-    from litellm.llms.anthropic.messages.native.streaming_iterator import is_anthropic_content_delta_chunk
-
     if has_generated_content:
         return False
+    from litellm.llms.anthropic.messages.native.streaming_iterator import is_anthropic_content_delta_chunk
+
     return is_anthropic_content_delta_chunk(chunk) or buffered_chunk_count >= MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS
 
 
@@ -1646,10 +1651,9 @@ def _anthropic_recoverable_frame_error(
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
     its class or a fallback can still take over; None forwards the frame as the provider sent it."""
-    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
-
     if has_generated_content or error_event is None:
         return None
+    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
     error_type, message, status_code = error_event
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
@@ -1753,7 +1757,9 @@ def wrap_anthropic_stream(
                 else reads
             )
             async for chunk in _areported(attempt, items, usage.total_tokens, usage.observe):
-                if _goes_out_live_while_held(chunk, not has_generated_content, sends_message_start_live, not buffered):
+                if not has_generated_content and _goes_out_live_while_held(
+                    chunk, True, sends_message_start_live, not buffered
+                ):
                     message_start_sent = message_start_sent or _opens_message_start(chunk)
                     wrapper.note_client_message_start(chunk)
                     yield chunk
@@ -1767,14 +1773,20 @@ def wrap_anthropic_stream(
                     if not has_generated_content and isinstance(chunk, (bytes, bytearray))  # pyright: ignore[reportUnnecessaryIsInstance]  # see above
                     else chunk
                 )
-                if _stream_commits_now(parse_window, has_generated_content, len(buffered)):
+                if not has_generated_content and _stream_commits_now(parse_window, False, len(buffered)):
                     has_generated_content = True
-                error_event = parse_anthropic_error_event(parse_window)
+                error_event = (
+                    parse_anthropic_error_event(parse_window)
+                    if (type(parse_window) is not bytes or b"error" in parse_window)
+                    else None
+                )
                 bridged_failure = _bridged_stream_failure(source_iterator) if error_event is not None else None
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
-                recoverable_frame_error = _anthropic_recoverable_frame_error(
-                    attempt, error_event, chunk, has_generated_content, model
+                recoverable_frame_error = (
+                    _anthropic_recoverable_frame_error(attempt, error_event, chunk, has_generated_content, model)
+                    if error_event is not None
+                    else None
                 )
                 refusal_stop_details = (
                     parse_anthropic_refusal_stop_details(parse_window)

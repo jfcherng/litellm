@@ -262,10 +262,56 @@ def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
     return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
 
 
+# Integer bounds ``meteorjson`` parses as int: anything outside becomes a float at or beyond these magnitudes.
+_ORJSON_MIN_ROUNDED_FLOAT: Final = -9223372036854775808.0  # -2**63
+_ORJSON_MAX_ROUNDED_FLOAT: Final = 18446744073709551616.0  # 2**64
+
+
+def _decoded_may_hold_rounded_integer(decoded: object) -> bool:
+    """Whether a ``meteorjson`` result holds a float an out-of-range integer was rounded into.
+
+    Walks the decoded JSON instead of translating the whole request body; only a float at or beyond
+    the int64/uint64 bounds can be such a rounded integer (a genuine JSON float of that magnitude
+    decodes identically with the stdlib parser, so the fallback below stays behavior-preserving).
+    """
+    decoded_type: Final = type(decoded)
+    if decoded_type is dict:
+        stack: list[object] = list(
+            decoded.values()  # pyright: ignore[reportAttributeAccessIssue]  # narrowed below
+        )
+    elif decoded_type is list:
+        stack = list(decoded)  # pyright: ignore[reportArgumentType]  # narrowed below
+    else:
+        return False
+    while stack:
+        value = stack.pop()
+        value_type: Final = type(value)
+        if value_type is dict:
+            for child in value.values():  # pyright: ignore[reportAttributeAccessIssue]  # narrowed below
+                child_type: Final = type(child)
+                if child_type is float:
+                    if child >= _ORJSON_MAX_ROUNDED_FLOAT or child <= _ORJSON_MIN_ROUNDED_FLOAT:
+                        return True
+                elif child_type is dict or child_type is list:
+                    stack.append(child)
+        elif value_type is list:
+            for child in value:  # pyright: ignore[reportArgumentType]  # narrowed below
+                child_type: Final = type(child)
+                if child_type is float:
+                    if child >= _ORJSON_MAX_ROUNDED_FLOAT or child <= _ORJSON_MIN_ROUNDED_FLOAT:
+                        return True
+                elif child_type is dict or child_type is list:
+                    stack.append(child)
+        elif value_type is float:
+            if value >= _ORJSON_MAX_ROUNDED_FLOAT or value <= _ORJSON_MIN_ROUNDED_FLOAT:
+                return True
+    return False
+
+
 def _decode_json_object(body: bytes) -> Mapping[str, object]:
     """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
     decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
-    if not _may_hold_an_integer_orjson_rounds(body):
+    if not _decoded_may_hold_rounded_integer(decoded):
         return decoded
     try:
         return _JSON_REQUEST_BODY.validate_python(json.loads(body))

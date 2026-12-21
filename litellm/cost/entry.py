@@ -466,8 +466,17 @@ def completion_cost(
             if base_model is None and custom_pricing is not True
             else None
         )
+        logged_optional_params: object
+        if optional_params is None:
+            logged_optional_params = None
+        elif isinstance(optional_params, dict) and all(type(key) is str for key in optional_params):
+            logged_optional_params = optional_params
+        elif isinstance(optional_params, Mapping) and all(isinstance(key, str) for key in optional_params):
+            logged_optional_params = optional_params
+        else:
+            logged_optional_params = LOGGED_LITELLM_PARAMS.validate_python(optional_params)
         invoked_model_id: Final = invoked_model_id_for_cost(
-            LOGGED_LITELLM_PARAMS.validate_python(optional_params) if optional_params is not None else None,
+            logged_optional_params,
             litellm_logging_obj,
         )
         selected_model: Final = select_model_name_for_cost_calc(
@@ -507,6 +516,8 @@ def completion_cost(
             (get_response_model(completion_response), request_pricing_provider),
             *(((model, request_pricing_provider),) if model is not None else ()),
         )
+        # Keep duplicate (model, provider) candidates: an earlier failed attempt can
+        # normalize/rebind provider state, so the same tuple may succeed on a later pass.
         potential_model_names: Final = (
             raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
         )
@@ -572,47 +583,76 @@ def completion_cost(
                             "usage",
                             usage_from_model(usage_obj),
                         )
-                    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
-                        _usage = decisions_usage(usage_obj).model_dump()
-                    elif isinstance(usage_obj, ExtractionUsage):
-                        _usage = extraction_usage(usage_obj).model_dump()
-                    elif usage_obj is None:
-                        _usage = {}
-                    elif isinstance(usage_obj, BaseModel):
-                        _usage = usage_obj.model_dump()
-                    else:
-                        _usage = usage_obj
-
-                    if litellm.AnthropicConfig.is_anthropic_usage_object(_usage):
-                        _usage = (
-                            litellm.AnthropicConfig()
-                            .calculate_usage(usage_object=_usage, reasoning_content=None)
-                            .model_dump()
+                    if type(usage_obj) is Usage and (
+                        usage_obj.__pydantic_extra__ is None
+                        or (
+                            "input_tokens" not in usage_obj.__pydantic_extra__
+                            and "output_tokens" not in usage_obj.__pydantic_extra__
                         )
-                    elif ResponseAPILoggingUtils.is_response_api_usage(_usage):
-                        _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
-                    elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
-                        tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
-                        _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
-                    elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
-                        _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(
-                            _usage
-                        ).model_dump()
-                    else:
-                        _usage = _usage
-
-                    # get input/output tokens from completion_response
-                    prompt_tokens = _usage.get("prompt_tokens", 0)
-                    completion_tokens = _usage.get("completion_tokens", 0)
-                    cache_creation_input_tokens = _usage.get("cache_creation_input_tokens", 0)
-                    cache_read_input_tokens = _usage.get("cache_read_input_tokens", 0)
-                    if (
-                        "prompt_tokens_details" in _usage
-                        and _usage["prompt_tokens_details"] != {}
-                        and _usage["prompt_tokens_details"]
                     ):
-                        prompt_tokens_details = _usage.get("prompt_tokens_details") or {}
-                        cache_read_input_tokens = prompt_tokens_details.get("cached_tokens", 0)
+                        # Fast path: avoid dumping the common Usage model to a dict only to read
+                        # these scalar fields back out (and skip the unrelated usage-shape transforms).
+                        usage_dict = usage_obj.__dict__
+                        usage_extra = usage_obj.__pydantic_extra__
+                        if usage_extra is not None and "prompt_tokens_details" not in usage_dict:
+                            ptd = usage_extra.get("prompt_tokens_details")
+                        else:
+                            ptd = usage_dict.get("prompt_tokens_details")
+                        prompt_tokens = usage_dict.get("prompt_tokens", 0)
+                        completion_tokens = usage_dict.get("completion_tokens", 0)
+                        if usage_extra is not None:
+                            cache_creation_input_tokens = usage_extra.get("cache_creation_input_tokens", 0)
+                            cache_read_input_tokens = usage_extra.get("cache_read_input_tokens", 0)
+                        else:
+                            cache_creation_input_tokens = 0
+                            cache_read_input_tokens = 0
+                        if ptd is not None and ptd != {}:
+                            if isinstance(ptd, Mapping):
+                                cache_read_input_tokens = ptd.get("cached_tokens", 0)
+                            else:
+                                cache_read_input_tokens = getattr(ptd, "cached_tokens", 0)
+                    else:
+                        if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
+                            _usage = decisions_usage(usage_obj).model_dump()
+                        elif isinstance(usage_obj, ExtractionUsage):
+                            _usage = extraction_usage(usage_obj).model_dump()
+                        elif usage_obj is None:
+                            _usage = {}
+                        elif isinstance(usage_obj, BaseModel):
+                            _usage = usage_obj.model_dump()
+                        else:
+                            _usage = usage_obj
+
+                        if litellm.AnthropicConfig.is_anthropic_usage_object(_usage):
+                            _usage = (
+                                litellm.AnthropicConfig()
+                                .calculate_usage(usage_object=_usage, reasoning_content=None)
+                                .model_dump()
+                            )
+                        elif ResponseAPILoggingUtils.is_response_api_usage(_usage):
+                            _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
+                        elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
+                            tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
+                            _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
+                        elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
+                            _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(
+                                _usage
+                            ).model_dump()
+                        else:
+                            _usage = _usage
+
+                        # get input/output tokens from completion_response
+                        prompt_tokens = _usage.get("prompt_tokens", 0)
+                        completion_tokens = _usage.get("completion_tokens", 0)
+                        cache_creation_input_tokens = _usage.get("cache_creation_input_tokens", 0)
+                        cache_read_input_tokens = _usage.get("cache_read_input_tokens", 0)
+                        if (
+                            "prompt_tokens_details" in _usage
+                            and _usage["prompt_tokens_details"] != {}
+                            and _usage["prompt_tokens_details"]
+                        ):
+                            prompt_tokens_details = _usage.get("prompt_tokens_details") or {}
+                            cache_read_input_tokens = prompt_tokens_details.get("cached_tokens", 0)
 
                     hidden_params = getattr(completion_response, "_hidden_params", None)
                     if hidden_params is not None:
@@ -620,7 +660,7 @@ def completion_cost(
                             "custom_llm_provider", custom_llm_provider or None
                         )
                         hidden_region_name = require_attributes(
-                            ATTRIBUTE_VALUE.validate_python(hidden_params), SupportsGetWithDefault, "get"
+                            hidden_params, SupportsGetWithDefault, "get"
                         ).get("region_name", NO_HIDDEN_VALUE)
                         if hidden_region_name is None or isinstance(hidden_region_name, str):
                             region_name = hidden_region_name
@@ -632,7 +672,7 @@ def completion_cost(
                         prompt_tokens = token_counter(model=model, messages=messages)
                     elif len(prompt) > 0:
                         prompt_tokens = token_counter(model=model, text=prompt)
-                    completion_tokens = token_counter(model=model, text=completion)
+                    completion_tokens = 0 if completion == "" else token_counter(model=model, text=completion)
 
                 # Handle A2A calls before model check - A2A doesn't require a model
                 if call_type in A2A_CALL_TYPES:
@@ -994,6 +1034,12 @@ def get_response_cost_from_hidden_params(
     additional_headers: Final = params.get("additional_headers")
     if not isinstance(additional_headers, Mapping):
         return None
+    if type(additional_headers) is dict:
+        for header_key in additional_headers:
+            if type(header_key) is not str:
+                break
+        else:
+            return _billable_header_cost(additional_headers.get("llm_provider-x-litellm-response-cost"))
     headers: Final = _ADDITIONAL_HEADERS.validate_python(additional_headers)
     return _billable_header_cost(headers.get("llm_provider-x-litellm-response-cost"))
 

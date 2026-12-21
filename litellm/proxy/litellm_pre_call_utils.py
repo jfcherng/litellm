@@ -3165,11 +3165,14 @@ def refresh_proxy_server_request_body_snapshot(
 
 
 def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] | None) -> bool:
-    general_settings_view: Final = as_str_mapping(general_settings)
-    return bool(
-        (general_settings_view.get("forward_llm_provider_auth_headers", False) if general_settings_view else False)
-        or attribute_or_none(litellm, "forward_llm_provider_auth_headers")
-    )
+    if type(general_settings) is dict:
+        configured: Final = general_settings.get("forward_llm_provider_auth_headers", False)
+    else:
+        general_settings_view: Final = as_str_mapping(general_settings)
+        configured = (
+            general_settings_view.get("forward_llm_provider_auth_headers", False) if general_settings_view else False
+        )
+    return bool(configured or getattr(litellm, "forward_llm_provider_auth_headers", False))
 
 
 def _cleaned_request_headers(
@@ -5260,6 +5263,13 @@ def add_provider_specific_headers_to_request(
         for header, value in headers.items()
         if header.lower().startswith(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
     }
+    if not (
+        anthropic_api_headers
+        or anthropic_oauth_credential_headers
+        or chatgpt_oauth_credential_headers
+        or typesafe_danger_zone_headers
+    ):
+        return False
 
     scoped_headers: Final = [
         scoped_header

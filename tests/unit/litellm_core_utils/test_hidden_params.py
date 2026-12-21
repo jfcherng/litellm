@@ -471,3 +471,45 @@ def test_only_the_firerouter_headers_are_kept_for_a_translated_route():
         "llm_provider-x-firerouter-trace-id": "trace-1",
     }
     assert fireworks_provider_headers(other_reply) == {}
+
+
+def test_stored_attribute_reads_pydantic_fields_and_extras() -> None:
+    from pydantic import ConfigDict
+
+    from litellm.litellm_core_utils.hidden_params import stored_attribute
+
+    class ExtraModel(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        declared: int = 1
+
+    model: Final = ExtraModel(declared=2)
+    setattr(model, "extra_attr", "v")
+
+    assert stored_attribute(model, "declared") == 2
+    assert stored_attribute(model, "extra_attr") == "v"
+    assert stored_attribute(model, "missing") is None
+    assert stored_attribute({"declared": 2}, "declared") is None
+
+
+def test_get_hidden_params_reads_pydantic_private_and_extra_storage() -> None:
+    from types import MappingProxyType
+
+    from pydantic import ConfigDict, PrivateAttr
+
+    class PrivateModel(BaseModel):
+        _hidden_params: dict = PrivateAttr(default_factory=lambda: {"private": True})
+
+    class ExtraModel(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+    private_model: Final = PrivateModel()
+    assert get_hidden_params(private_model) is private_model.__pydantic_private__["_hidden_params"]
+
+    extra_model: Final = ExtraModel()
+    extra_storage: Final = {"extra": True}
+    setattr(extra_model, HIDDEN_PARAMS_ATTR, extra_storage)
+    assert get_hidden_params(extra_model) is extra_storage
+
+    non_dict_mapping: Final = MappingProxyType({HIDDEN_PARAMS_ATTR: {"mapping": True}})
+    assert get_hidden_params(non_dict_mapping) is None

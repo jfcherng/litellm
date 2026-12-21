@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Final, Protocol
 
-from litellm.litellm_core_utils.core_helpers import has_attributes
 
 
 class _RemovableMetric(Protocol):
@@ -156,9 +155,10 @@ class BoundedPrometheusSeriesTracker:
         still exists.
         """
         try:
-            if not has_attributes(metric, _RemovableMetric, "remove"):
+            remove = getattr(metric, "remove", None)
+            if not callable(remove):
                 return False
-            metric.remove(*label_values)
+            remove(*label_values)
             return True
         except KeyError:
             return True

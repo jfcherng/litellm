@@ -1,3 +1,4 @@
+import json
 from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
@@ -111,6 +112,22 @@ def convert_model_response_to_streaming(
 
 
 UPSTREAM_ABORT_MESSAGE: Final = "Upstream generation aborted (finish_reason=abort)"
+# Marks a ModelResponseStream freshly produced by a stream chunk_parser so the
+# streaming handler can safely reuse it as its processed output chunk.
+PARSED_CHUNK_PRIVATE_KEY: Final = "_litellm_parsed_stream_chunk"
+# Extra marker value set by chunk parsers that already validated the chunk as a
+# single-choice plain text delta eligible for the streaming handler fast path.
+PARSED_PLAIN_DELTA_MARKER: Final = "plain_delta"
+
+
+def _loads_json_object(payload: str) -> dict[str, object] | None:
+    if not payload or (payload[0] != "{" and not payload.lstrip().startswith("{")):
+        return None
+    try:
+        decoded: Final = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    return decoded if type(decoded) is dict else None
 
 
 class _StreamedChoice(BaseModel):
@@ -191,21 +208,37 @@ class BaseModelResponseIterator:
 
     def _handle_string_chunk(self, str_line: str) -> GenericStreamingChunk | ModelResponseStream:
         # chunk is a str at this point
-        stripped_json_chunk: Final = BaseModelResponseIterator.string_to_dict_parser(str_line=str_line)
         stripped_sse_chunk: Final = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(str_line)
-        if stripped_sse_chunk is not None and stripped_sse_chunk.strip() == STREAM_SSE_DONE_STRING:
-            return GenericStreamingChunk(
-                text="",
-                is_finished=True,
-                finish_reason="stop",
-                usage=None,
-                index=0,
-                tool_use=None,
-            )
-        elif stripped_json_chunk:
+        if type(str_line) is str and type(stripped_sse_chunk) is str:
+            if stripped_sse_chunk.strip() == STREAM_SSE_DONE_STRING:
+                return GenericStreamingChunk(
+                    text="",
+                    is_finished=True,
+                    finish_reason="stop",
+                    usage=None,
+                    index=0,
+                    tool_use=None,
+                )
+            stripped_json_chunk: dict[str, object] | None = _loads_json_object(stripped_sse_chunk)
+        else:
+            stripped_json_chunk = BaseModelResponseIterator.string_to_dict_parser(str_line=str_line)
+            if stripped_sse_chunk is not None and stripped_sse_chunk.strip() == STREAM_SSE_DONE_STRING:
+                return GenericStreamingChunk(
+                    text="",
+                    is_finished=True,
+                    finish_reason="stop",
+                    usage=None,
+                    index=0,
+                    tool_use=None,
+                )
+        if stripped_json_chunk:
             parsed_chunk: Final = self.chunk_parser(chunk=stripped_json_chunk)
             if '"abort"' in str_line:
                 raise_on_upstream_abort(stripped_json_chunk)
+            if type(parsed_chunk) is ModelResponseStream:
+                private: Final = parsed_chunk.__pydantic_private__
+                if type(private) is dict and PARSED_CHUNK_PRIVATE_KEY not in private:
+                    private[PARSED_CHUNK_PRIVATE_KEY] = True
             return parsed_chunk
         else:
             return GenericStreamingChunk(
@@ -262,6 +295,10 @@ class BaseModelResponseIterator:
                 raise RuntimeError(f"Error receiving chunk from stream: {e}")
 
             try:
+                if type(chunk) is str:
+                    if not chunk or not is_sse_payload_line(chunk):
+                        continue
+                    return self._handle_string_chunk(str_line=chunk)
                 str_line = chunk
                 if isinstance(chunk, bytes):  # Handle binary data
                     str_line = chunk.decode("utf-8")  # Convert bytes to string

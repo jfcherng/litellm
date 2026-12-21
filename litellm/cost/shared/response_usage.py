@@ -57,6 +57,9 @@ def get_response_model(completion_response: object) -> str | None:
 
     if isinstance(completion_response, InteractionsAPIResponse):
         return completion_response.model or completion_response.agent
+    if type(completion_response) is ModelResponse:
+        model_value = completion_response.__dict__.get("model")
+        return model_value if isinstance(model_value, str) else None
     if isinstance(completion_response, BaseModel):
         return getattr(completion_response, "model", None)
     elif isinstance(completion_response, dict):
@@ -113,6 +116,9 @@ def resolve_billable_service_tier(requested: object, served: object) -> str | No
     )
 
 
+_FAST_SERVICE_TIER_MODELS: Final = (ModelResponse, ModelResponseStream, Usage)
+
+
 def served_service_tier(completion_response: object, usage_object: Usage | None) -> str | None:
     """Find the tier the provider actually served: response, then usage, then Gemini trafficType."""
     response_tier: Final = _extract_service_tier(completion_response)
@@ -124,10 +130,14 @@ def served_service_tier(completion_response: object, usage_object: Usage | None)
     hidden_params: Final[object] = getattr(completion_response, "_hidden_params", None)
     if hidden_params is None:
         return None
-    provider_specific: Final[object] = (
-        require_attributes(hidden_params, _SupportsGet, "get").get("provider_specific_fields") or {}
-    )
-    raw_traffic_type: Final = require_attributes(provider_specific, _SupportsGet, "get").get("traffic_type")
+    if isinstance(hidden_params, Mapping):
+        provider_specific: Final[object] = hidden_params.get("provider_specific_fields") or {}
+    else:
+        provider_specific = require_attributes(hidden_params, _SupportsGet, "get").get("provider_specific_fields") or {}
+    if isinstance(provider_specific, Mapping):
+        raw_traffic_type: Final[object] = provider_specific.get("traffic_type")
+    else:
+        raw_traffic_type = require_attributes(provider_specific, _SupportsGet, "get").get("traffic_type")
     if not raw_traffic_type:
         return None
     return _map_traffic_type_to_service_tier(raw_traffic_type) or "default"
@@ -136,6 +146,12 @@ def served_service_tier(completion_response: object, usage_object: Usage | None)
 def _extract_service_tier(source: object) -> str | None:
     """Read a raw ``service_tier`` off a response body or usage object, dict or pydantic model alike."""
     if isinstance(source, BaseModel):
+        if type(source) in _FAST_SERVICE_TIER_MODELS:
+            values: Final[Mapping[str, object]] = source.__dict__
+            if "service_tier" in values:
+                return values["service_tier"]  # pyright: ignore[reportReturnType]
+            extra: Final[Mapping[str, object] | None] = source.__pydantic_extra__
+            return extra.get("service_tier") if extra is not None else None  # pyright: ignore[reportReturnType]
         return getattr(source, "service_tier", None)
     elif isinstance(source, dict):
         return source.get("service_tier")

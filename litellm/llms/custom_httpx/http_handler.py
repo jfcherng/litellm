@@ -19,7 +19,7 @@ import certifi
 import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
-from httpx._client import UseClientDefault
+from httpx._client import BoundAsyncStream, UseClientDefault
 from httpx._config import DEFAULT_LIMITS
 from httpx._types import CertTypes, QueryParamTypes, RequestFiles
 from httpx._utils import get_environment_proxies
@@ -316,7 +316,10 @@ _SURROGATE_RE: Final = re.compile(r"[\ud800-\udfff]")
 
 
 def _repair_surrogates(value: str) -> str:
-    if not _SURROGATE_RE.search(value):
+    # Fast path: str.isascii() is a C-level O(1) flag check in CPython, and ASCII
+    # (U+0000..U+007F) can never contain a surrogate (U+D800..U+DFFF), so the
+    # common ASCII-only request body skips the regex scan entirely.
+    if value.isascii() or not _SURROGATE_RE.search(value):
         return value
     return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
 
@@ -1107,7 +1110,56 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream, follow_redirects=_follow_redirects)
+            async_client: Final = self.client
+            response: httpx.Response | None = None
+            transport: Final = async_client._transport_for_url(req.url)
+            if (
+                self._owns_client
+                and type(async_client).send is _HTTPX_ASYNC_CLIENT_SEND
+                and "send" not in async_client.__dict__
+                and getattr(type(transport), "_litellm_direct_post", False) is True
+                and not async_client._mounts
+                and async_client._auth is None
+                and not async_client._event_hooks["request"]
+                and not async_client._event_hooks["response"]
+                and len(async_client.cookies) == 0
+                and not async_client.is_closed
+            ):
+                # The standard owned aiohttp transport needs none of httpx's send
+                # middleware (cookies, auth, event hooks, redirect loop) when they
+                # are all empty. Any redirect falls back to the regular send path.
+                started: Final = time.perf_counter()
+                try:
+                    response = await transport.handle_async_request(req)
+                except httpx.RequestError as exc:
+                    exc.request = req
+                    raise
+                response.stream = BoundAsyncStream(response.stream, response=response, start=started)
+                response.default_encoding = async_client._default_encoding
+                effective_follow_redirects: Final = (
+                    async_client.follow_redirects
+                    if _follow_redirects is USE_CLIENT_DEFAULT
+                    else _follow_redirects
+                )
+                if response.has_redirect_location:
+                    next_request: Final = async_client._build_redirect_request(req, response)
+                    if effective_follow_redirects:
+                        await response.aread()
+                        redirected: Final = await async_client.send(
+                            next_request, stream=stream, follow_redirects=True
+                        )
+                        redirected.history = [response, *redirected.history]
+                        response = redirected
+                    else:
+                        response.next_request = next_request
+                if not stream and not response.is_stream_consumed:
+                    try:
+                        await response.aread()
+                    except BaseException:
+                        await response.aclose()
+                        raise
+            if response is None:
+                response = await async_client.send(req, stream=stream, follow_redirects=_follow_redirects)
             if stream:
                 anchor_handler_to(response, self)
             response.raise_for_status()
@@ -2253,6 +2305,7 @@ def get_httpx_client(params: dict | None = None) -> HTTPHandler:
 
 
 _get_httpx_client = get_httpx_client
+_HTTPX_ASYNC_CLIENT_SEND: Final = httpx.AsyncClient.send
 
 
 def handler_for_httpx_client(client: httpx.Client | httpx.AsyncClient) -> HTTPHandler | AsyncHTTPHandler:

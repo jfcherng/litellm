@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, starmap
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
@@ -53,8 +53,52 @@ class ClientEffort(Enum):
 
 _JsonValue = TypeVar("_JsonValue")
 
+# Conservative bound: ints wider than this may exceed the interpreter's int->str
+# digit limit inside json.dumps/loads, where the original helper returns the
+# input unchanged instead of a copy. Plain schemas never contain such ints.
+_PLAIN_JSON_SAFE_INT_BITS: Final = 14000
+
+
+class _NotPlainJSON(Exception):
+    pass
+
+
+def _plain_json_clone(value: object) -> object:
+    """Structural copy of exact-builtin JSON values, else raise _NotPlainJSON.
+
+    Mirrors ``json.loads(json.dumps(value, default=dict))`` for plain JSON trees:
+    dicts/lists become fresh containers, scalars are reused (immutable), shared
+    child references are duplicated like the JSON round-trip does, and anything
+    non-plain (subclasses, tuples, non-str keys, NaN policy is handled because
+    json accepts them, so floats are fine; non-finite floats are JSON-round-tripped
+    as-is) falls back to the original helper.
+    """
+    value_type: Final = type(value)
+    if value_type is str or value_type is bool or value is None:
+        return value
+    if value_type is int:
+        if value.bit_length() > _PLAIN_JSON_SAFE_INT_BITS:
+            raise _NotPlainJSON
+        return value
+    if value_type is float:
+        return value
+    if value_type is list:
+        return [_plain_json_clone(item) for item in value]
+    if value_type is dict:
+        cloned: dict[object, object] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _NotPlainJSON
+            cloned[key] = _plain_json_clone(item)
+        return cloned
+    raise _NotPlainJSON
+
 
 def json_copy_or_original(value: _JsonValue) -> _JsonValue:
+    try:
+        return cast(_JsonValue, _plain_json_clone(value))
+    except (_NotPlainJSON, RecursionError):
+        pass
     try:
         return json.loads(json.dumps(value, default=dict))
     except (TypeError, ValueError, RecursionError):

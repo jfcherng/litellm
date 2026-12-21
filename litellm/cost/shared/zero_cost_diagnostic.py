@@ -72,6 +72,14 @@ def _effective_pricing_key(key: str, pricing_entry: Mapping[str, object]) -> str
 
 
 def _nested_pricing(value: object) -> Mapping[str, object] | tuple[object, ...] | None:
+    if type(value) is dict:
+        for key in value:
+            if type(key) is not str:
+                break
+        else:
+            return value
+    elif type(value) is tuple:
+        return value
     try:
         return _NESTED_PRICING.validate_python(value)
     except ValidationError:

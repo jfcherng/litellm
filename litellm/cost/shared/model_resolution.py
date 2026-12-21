@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias, cast
 
@@ -8,10 +9,12 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import verbose_logger
-from litellm.constants import SUBSCRIPTION_BACKED_PROVIDERS
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, SUBSCRIPTION_BACKED_PROVIDERS
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
+from litellm.litellm_core_utils.fallback_generalizations import fallback_generalizations_version
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
 from litellm.utils import (
@@ -73,9 +76,12 @@ def get_provider_for_cost_calc(
 
 
 def get_hidden_str_for_cost_calc(hidden_params: object, key: str) -> str | None:
-    if not isinstance(hidden_params, Mapping):
+    if type(hidden_params) is dict:
+        value: object = hidden_params.get(key)
+    elif isinstance(hidden_params, Mapping):
+        value = hidden_params.get(key)
+    else:
         return None
-    value: Final[object] = hidden_params.get(key)
     return value if isinstance(value, str) and value else None
 
 
@@ -274,8 +280,17 @@ def select_model_name_for_cost_calc(
 
     completion_response_model: Final = _get_response_model(completion_response)
     hidden_params: Final[dict | None] = getattr(completion_response, "_hidden_params", None)
-    provider_response_model: Final = get_hidden_str_for_cost_calc(hidden_params, "provider_response_model")
-    requested_model: Final = model or get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name")
+    if type(hidden_params) is dict:
+        provider_response_model: str | None = hidden_params.get("provider_response_model")
+        if not isinstance(provider_response_model, str) or not provider_response_model:
+            provider_response_model = None
+        requested_hidden_model: str | None = hidden_params.get("litellm_model_name")
+        if not isinstance(requested_hidden_model, str) or not requested_hidden_model:
+            requested_hidden_model = None
+    else:
+        provider_response_model = get_hidden_str_for_cost_calc(hidden_params, "provider_response_model")
+        requested_hidden_model = get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name")
+    requested_model: Final = model or requested_hidden_model
     priced_base_model: Final = base_model_for_pricing(base_model)
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
     configured_model: Final = model or (
@@ -286,11 +301,16 @@ def select_model_name_for_cost_calc(
     )
     bedrock_pricing_model: Final = bedrock_model_info["key"] if bedrock_model_info is not None else None
     priced_from_response: Final = provider_response_model is not None or completion_response_model is not None
-    priced_region: Final = (
-        get_hidden_str_for_cost_calc(hidden_params, "region_name") or region_name
-        if not explicit_pricing and priced_from_response
-        else None
-    )
+    if not explicit_pricing and priced_from_response:
+        if type(hidden_params) is dict:
+            hidden_region: str | None = hidden_params.get("region_name")
+            if not isinstance(hidden_region, str) or not hidden_region:
+                hidden_region = None
+        else:
+            hidden_region = get_hidden_str_for_cost_calc(hidden_params, "region_name")
+        priced_region: Final = hidden_region or region_name
+    else:
+        priced_region = None
 
     if custom_pricing is True:
         if router_model_id is not None and router_model_id in litellm.model_cost:
@@ -310,7 +330,7 @@ def select_model_name_for_cost_calc(
         )
 
     elif provider_response_model is not None:
-        return _served_or_priced_requested_model(
+        return _served_or_priced_requested_model_cached(
             provider_response_model, requested_model, custom_llm_provider, priced_region
         )
 
@@ -319,7 +339,7 @@ def select_model_name_for_cost_calc(
             return_model = hidden_params.get("model", model)
 
     if return_model is None and completion_response_model is not None:
-        return _served_or_priced_requested_model(
+        return _served_or_priced_requested_model_cached(
             completion_response_model, requested_model, custom_llm_provider, priced_region
         )
 
@@ -334,18 +354,57 @@ def select_model_name_for_cost_calc(
 _select_model_name_for_cost_calc = select_model_name_for_cost_calc
 
 
-def _cost_map_model_name(model: str, custom_llm_provider: str | None, region_name: str | None) -> str:
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _cost_map_model_name_at(
+    _version: ModelCostVersion, model: str, custom_llm_provider: str | None, region_name: str | None
+) -> str:
     if custom_llm_provider is None or _model_contains_known_llm_provider(model):
         return model
     provider_prefix: Final = custom_llm_provider if region_name is None else f"{custom_llm_provider}/{region_name}"
     return _strip_unregistered_leading_segments(f"{provider_prefix}/{model}", region_name)
 
 
+def _cost_map_model_name(model: str, custom_llm_provider: str | None, region_name: str | None) -> str:
+    return _cost_map_model_name_at(model_cost_version(), model, custom_llm_provider, region_name)
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _unmapped_model_generalization_at(
+    _version: ModelCostVersion,
+    _fallback_version: int,
+    model: str,
+    custom_llm_provider: str | None,
+) -> Mapping[str, object] | None:
+    return unmapped_model_generalization(model, custom_llm_provider)
+
+
+def _unmapped_model_generalization(model: str, custom_llm_provider: str | None) -> Mapping[str, object] | None:
+    """``unmapped_model_generalization`` cached on the cost map and rule versions."""
+    return _unmapped_model_generalization_at(
+        model_cost_version(), fallback_generalizations_version(), model, custom_llm_provider
+    )
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _mapped_fill_missing_at(
+    _fallback_version: int,
+    key: str,
+    provider: str,
+    mode: str,
+) -> Mapping[str, object] | None:
+    return mapped_model_fill_missing(key, {"mode": mode, "litellm_provider": provider})
+
+
 def declared_cost_map_pricing(key: str, model: str, custom_llm_provider: str | None) -> Mapping[str, object]:
     entry: Final = raw_cost_map_entry(key)
     if entry is None:
-        return unmapped_model_generalization(model, custom_llm_provider) or MappingProxyType({})
-    fill_missing: Final = mapped_model_fill_missing(key, entry)
+        generalization: Final = _unmapped_model_generalization(model, custom_llm_provider)
+        return dict(generalization) if generalization is not None else MappingProxyType({})
+    mode: Final = entry.get("mode", "chat")
+    provider: Final = entry.get("litellm_provider", "")
+    if not isinstance(mode, str) or not isinstance(provider, str):
+        return entry
+    fill_missing: Final = _mapped_fill_missing_at(fallback_generalizations_version(), key, provider, mode)
     return entry if fill_missing is None else MappingProxyType({**fill_missing, **entry})
 
 
@@ -384,6 +443,31 @@ def _served_or_priced_requested_model(
     if _resolves_to_rates(served, pricing_provider):
         return served
     return requested if _resolves_to_rates(requested, pricing_provider) else served
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _served_or_priced_requested_model_at(
+    _version: ModelCostVersion,
+    _fallback_version: int,
+    served_model: str,
+    requested_model: str | None,
+    custom_llm_provider: str | None,
+    priced_region: str | None,
+) -> str:
+    return _served_or_priced_requested_model(served_model, requested_model, custom_llm_provider, priced_region)
+
+
+def _served_or_priced_requested_model_cached(
+    served_model: str, requested_model: str | None, custom_llm_provider: str | None, priced_region: str | None
+) -> str:
+    return _served_or_priced_requested_model_at(
+        model_cost_version(),
+        fallback_generalizations_version(),
+        served_model,
+        requested_model,
+        custom_llm_provider,
+        priced_region,
+    )
 
 
 def _is_fireworks_router(requested_model: str, custom_llm_provider: str | None) -> bool:
@@ -435,7 +519,15 @@ def configured_search_cost_per_query(litellm_logging_obj: LitellmLoggingObject |
     logged_params: Final = getattr(litellm_logging_obj, "litellm_params", None)
     if logged_params is None:
         return None
-    cost_per_query: Final = LOGGED_LITELLM_PARAMS.validate_python(logged_params).get("input_cost_per_query")
+    if type(logged_params) is dict:
+        for param_key in logged_params:
+            if type(param_key) is not str:
+                logged_params = LOGGED_LITELLM_PARAMS.validate_python(logged_params)
+                break
+        else:
+            cost_per_query: Final[object] = logged_params.get("input_cost_per_query")
+            return float(cost_per_query) if isinstance(cost_per_query, (int, float)) else None
+    cost_per_query = LOGGED_LITELLM_PARAMS.validate_python(logged_params).get("input_cost_per_query")
     return float(cost_per_query) if isinstance(cost_per_query, (int, float)) else None
 
 
@@ -447,7 +539,26 @@ def _logged_api_base(litellm_logging_obj: LitellmLoggingObject | None) -> str | 
     logged_params: Final = getattr(litellm_logging_obj, "litellm_params", None)
     if not isinstance(logged_params, Mapping):
         return None
-    api_base: Final = LOGGED_LITELLM_PARAMS.validate_python(logged_params).get("api_base")
+    api_base: object
+    if type(logged_params) is dict:
+        cache_key = (id(logged_params), len(logged_params))
+        cached = getattr(litellm_logging_obj, "_logged_api_base_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            api_base = logged_params.get("api_base") if cached[1] else None
+        else:
+            for param_key in logged_params:
+                if type(param_key) is not str:
+                    logged_params = LOGGED_LITELLM_PARAMS.validate_python(logged_params)
+                    api_base = logged_params.get("api_base")
+                    break
+            else:
+                api_base = logged_params.get("api_base")
+                try:
+                    setattr(litellm_logging_obj, "_logged_api_base_cache", (cache_key, True))
+                except Exception:
+                    pass
+    else:
+        api_base = LOGGED_LITELLM_PARAMS.validate_python(logged_params).get("api_base")
     return api_base if isinstance(api_base, str) and api_base else None
 
 
@@ -492,12 +603,24 @@ def deployment_model_info(
 _CostCandidate: TypeAlias = tuple[str | None, str | None]
 
 
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _is_unpriced_generalized_candidate_at(
+    _version: ModelCostVersion,
+    _fallback_version: int,
+    model: str,
+    pricing_provider: str | None,
+) -> bool:
+    rule_info: Final = _unmapped_model_generalization(model, pricing_provider)
+    return rule_info is not None and not cost_map_entry_prices_anything(rule_info)
+
+
 def _is_unpriced_generalized_candidate(candidate: _CostCandidate) -> bool:
     model, pricing_provider = candidate
     if model is None:
         return False
-    rule_info: Final = unmapped_model_generalization(model, pricing_provider)
-    return rule_info is not None and not cost_map_entry_prices_anything(rule_info)
+    return _is_unpriced_generalized_candidate_at(
+        model_cost_version(), fallback_generalizations_version(), model, pricing_provider
+    )
 
 
 def ai21_catalog_candidates(
@@ -618,3 +741,11 @@ def pricing_entry_for_cost_calc(
     if resolved is None:
         return None
     return resolved["key"], declared_cost_map_pricing(resolved["key"], model or resolved["key"], custom_llm_provider)
+
+
+def clear_model_resolution_caches() -> None:
+    _cost_map_model_name_at.cache_clear()
+    _unmapped_model_generalization_at.cache_clear()
+    _mapped_fill_missing_at.cache_clear()
+    _served_or_priced_requested_model_at.cache_clear()
+    _is_unpriced_generalized_candidate_at.cache_clear()

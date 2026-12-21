@@ -536,6 +536,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         self.OTEL_ENDPOINT = self.config.endpoint
         self.OTEL_HEADERS = self.config.headers
         self._tracer_provider_cache: OrderedDict[str, _CachedTracerProvider] = OrderedDict()
+        self._tracer_cache: OrderedDict[str, tuple[object, object]] = OrderedDict()
         self._tracer_provider_cache_lock: Final = threading.Lock()
         self._max_dynamic_tracer_providers: Final = max(1, max_dynamic_tracer_providers)
         self._litellm_resource_memo: _Resource | None = None
@@ -1318,18 +1319,39 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             cached: Final = self._tracer_provider_cache.get(cache_key)
             if cached is not None:
                 self._tracer_provider_cache.move_to_end(cache_key)
-                return cached.provider.get_tracer(LITELLM_TRACER_NAME)
+                return self._tracer_for_locked(cache_key, cached)
 
         # Built outside the lock: exporter construction can block on DNS/TLS.
         built: Final = _CachedTracerProvider(provider=build(), owns_exporter=owns_exporter)
 
         with self._tracer_provider_cache_lock:
             winner, dropped = self._insert_or_drop(cache_key, built)
+            tracer: Final = self._tracer_for_locked(cache_key, winner)
 
-        if dropped is not None and dropped.owns_exporter:
-            # Off the caller's thread: shutdown joins the exporter worker.
-            _PROVIDER_SHUTDOWN_EXECUTOR.submit(_shutdown_tracer_provider, dropped.provider)
-        return winner.provider.get_tracer(LITELLM_TRACER_NAME)
+        if dropped is not None:
+            with self._tracer_provider_cache_lock:
+                stale_keys = [
+                    key for key, (provider, _) in self._tracer_cache.items() if provider is dropped.provider
+                ]
+                for key in stale_keys:
+                    self._tracer_cache.pop(key, None)
+            if dropped.owns_exporter:
+                # Off the caller's thread: shutdown joins the exporter worker.
+                _PROVIDER_SHUTDOWN_EXECUTOR.submit(_shutdown_tracer_provider, dropped.provider)
+        return tracer
+
+    def _tracer_for_locked(self, cache_key: str, entry: _CachedTracerProvider) -> "_Tracer":
+        """Return the cached tracer for ``entry`` (caller holds ``_tracer_provider_cache_lock``)."""
+        cached_tracer: Final = self._tracer_cache.get(cache_key)
+        if cached_tracer is not None and cached_tracer[0] is entry.provider:
+            self._tracer_cache.move_to_end(cache_key)
+            return cached_tracer[1]  # type: ignore[return-value]
+        tracer: Final = entry.provider.get_tracer(LITELLM_TRACER_NAME)
+        self._tracer_cache[cache_key] = (entry.provider, tracer)
+        limit: Final = self._max_dynamic_tracer_providers * 2
+        while len(self._tracer_cache) > limit:
+            self._tracer_cache.popitem(last=False)
+        return tracer
 
     def _get_tracer_with_dynamic_config(self, dynamic_config: OpenTelemetryConfig) -> "_Tracer":
         """Create (or reuse) a tracer whose exporter target comes from a per-request config."""
@@ -2546,7 +2568,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         if isinstance(value, (str, bool, int, float)):
             return value
         try:
-            return str(value)
+            from litellm.integrations._safe_dumps_cache import cached_str_repr
+
+            return cached_str_repr(value, "otel.cast_str")
         except Exception:
             return ""
 
@@ -2976,7 +3000,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         if isinstance(value, (str, bool, int, float)):
             return value
         try:
-            return str(value)
+            from litellm.integrations._safe_dumps_cache import cached_str_repr
+
+            return cached_str_repr(value, "otel.cast_str")
         except Exception:
             return ""
 

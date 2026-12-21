@@ -183,9 +183,11 @@ async def run_legacy_plan(
     current: Mapping[Field, object] = fields  # rebind-ok: each legacy entry may replace the kwargs
     for stage in serial:
         for entry in stage:
-            result = await _run_legacy(entry, binding, current)
-            if isinstance(result, Patch):
-                current = apply_patch(current, result)
+            started = _legacy_start(entry, binding, current)
+            if started is not None:
+                result = await started
+                if isinstance(result, Patch):
+                    current = apply_patch(current, result)
     if between is not None:
         current = await between(current)
     for stage in parallel:
@@ -195,7 +197,9 @@ async def run_legacy_plan(
         if failure is not None:
             raise failure
     for entry in plan.inline:
-        _ = await _run_legacy(entry, binding, current)
+        started = _legacy_start(entry, binding, current)
+        if started is not None:
+            _ = await started
     return current
 
 
@@ -453,14 +457,27 @@ class RequestScope:
         call: CallFacts | None,
         binding: LegacyBinding | None,
     ) -> _Chain:
-        if not stages:
-            return chain
-        stage: Final = stages[0]
-        results: Final = await self._run_stage(hook, stage, chain.fields, call, binding)
-        folded: Final = self._fold(hook, stage, results, chain)
-        if folded.terminal is not None:
-            return folded
-        return await self._run_stages(hook, stages[1:], folded, call, binding)
+        for stage in stages:
+            if stage and all(entry.subscription.legacy for entry in stage):
+                if len(stage) == 1:
+                    started = _legacy_start(stage[0], binding, chain.fields)
+                    if started is None:
+                        continue
+                    results = (await started,)
+                else:
+                    started_tuple = tuple(_legacy_start(entry, binding, chain.fields) for entry in stage)
+                    if all(result is None for result in started_tuple):
+                        continue
+                    results = await _gather_started(started_tuple, _fail_fast(hook, stage))
+            else:
+                results = await self._run_stage(hook, stage, chain.fields, call, binding)
+            if chain.reroute is None and all(result is None for result in results):
+                continue
+            folded: Final = self._fold(hook, stage, results, chain)
+            if folded.terminal is not None:
+                return folded
+            chain = folded
+        return chain
 
     def _fold(self, hook: Hook, stage: tuple[Entry, ...], results: tuple[object, ...], chain: _Chain) -> _Chain:
         pairs: Final = tuple(zip(stage, results, strict=True))

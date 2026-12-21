@@ -27,13 +27,24 @@ from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager, get_model_info_helper, model_cost_registration_row
+from litellm.utils import (
+    ProviderConfigManager,
+    cached_catalog_model_info,
+    get_model_info_helper,
+    model_cost_registration_row,
+)
+
+_DEFAULT_GET_MODEL_INFO_HELPER: Final = get_model_info_helper
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
 _SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
 RESPONSES_ONLY_PROVIDERS: Final = frozenset({"chatgpt", "github_copilot"})
 ROUTABLE_MODES: Final = frozenset({"chat", "responses"})
+# Providers with a branch below that can route a chat request to the Responses API.
+_RESPONSES_BRIDGE_CAPABLE_PROVIDERS: Final = frozenset(
+    {"openai", "azure", "azure_ai", "bedrock_mantle", "chatgpt", "xai", "vertex_ai"}
+)
 
 
 def deployment_routing_mode(deployment_model_info: Mapping[str, object] | None, custom_llm_provider: str) -> str | None:
@@ -429,10 +440,20 @@ def responses_api_bridge_check(
         return model_info, model
 
     try:
-        model_info = cast(
-            dict[str, object],
-            get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True),
-        )
+        if get_model_info_helper is not _DEFAULT_GET_MODEL_INFO_HELPER:
+            # Callers/tests replace this module attribute to stub catalog lookups; honor the override.
+            model_info = cast(
+                dict[str, object],
+                get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True),
+            )
+        else:
+            cached_model_info: Final = cached_catalog_model_info(
+                model=model, custom_llm_provider=custom_llm_provider
+            )
+            if isinstance(cached_model_info, Mapping):
+                # Copy the cached catalog row: this function annotates ``mode`` on it below
+                # and must not leak that annotation into other requests/callers.
+                model_info = dict(cached_model_info)
     except Exception as e:
         verbose_logger.debug("Error getting model info: %s", e)
 
@@ -440,6 +461,17 @@ def responses_api_bridge_check(
     pinned_mode: Final = (
         None if explicit_responses_prefix else deployment_routing_mode(deployment_model_info, custom_llm_provider)
     )
+    if (
+        not explicit_responses_prefix
+        and pinned_mode != "responses"
+        and custom_llm_provider not in _RESPONSES_BRIDGE_CAPABLE_PROVIDERS
+    ):
+        # None of the OpenAI/Azure/Mantle/Vertex/xAI bridges below can apply to this provider,
+        # and no responses/ prefix or deployment pin overrides it: only a chat pin annotation
+        # on the copied catalog row remains.
+        if pinned_mode == "chat" and backend_serves_chat_completions(model_info):
+            model_info["mode"] = "chat"
+        return model_info, model
     if custom_llm_provider == LlmProviders.CHATGPT or explicit_responses_prefix or pinned_mode == "responses":
         model = model.replace("responses/", "")
         model_info["mode"] = "responses"
@@ -635,6 +667,37 @@ def target_rejects_model_turn_end(
     return target_uses_gemini_converter(model, custom_llm_provider, litellm_params)
 
 
+def _non_whitespace_user_turn(message: object) -> bool | None:
+    """Whether ``message`` is provably not a whitespace-only user turn, or None when
+    the generic check must decide. Avoids str.strip() over very large text blocks."""
+    if not isinstance(message, Mapping):
+        return None
+    if message.get("role") != "user":
+        return True
+    content: Final = message.get("content")
+    if isinstance(content, str):
+        if content and not content.isspace():
+            return True
+        return None
+    if isinstance(content, (list, tuple)):
+        for block in content:
+            if not isinstance(block, Mapping):
+                return True
+            block_type: Final = block.get("type")
+            if block_type not in ("text", "input_text"):
+                return True
+            text: Final = block.get("text")
+            if isinstance(text, str):
+                if text and not text.isspace():
+                    return True
+            elif text:
+                return True
+        return None
+    if content is None:
+        return None
+    return None
+
+
 def needs_empty_user_turn_back(
     caller_last_message: Mapping[str, object] | None,
     sent_messages: Sequence[object],
@@ -642,7 +705,10 @@ def needs_empty_user_turn_back(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object],
 ) -> bool:
-    if not is_whitespace_user_message(caller_last_message):
+    non_whitespace: Final = _non_whitespace_user_turn(caller_last_message)
+    if non_whitespace is True:
+        return False
+    if non_whitespace is None and not is_whitespace_user_message(caller_last_message):
         return False
     if sent_messages and message_field(sent_messages[-1], "role") in _USER_TURN_ROLES:
         return False

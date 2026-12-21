@@ -18,6 +18,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import BATCH_TPD_DESCRIPTOR_SUFFIX
 from litellm.integrations.custom_logger_v2.call import CallContext
+from litellm.integrations.custom_logger_v2.enforcement import DeclaredView, FieldView
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import (
@@ -131,7 +132,21 @@ class PreCallAuthScope:
             _PRE_CALL_AUTH.reset(self._token)
 
 
+_FIELD_BY_NAME: Final = Field._value2member_map_
+
+
 def _member(source: object, name: str) -> object:
+    source_type: Final = type(source)
+    if source_type is DeclaredView:
+        field: Final = _FIELD_BY_NAME.get(name)
+        if field is not None and field in source._reads:  # pyright: ignore[reportPrivateUsage]  # the view's own slots
+            return source._fields.get(field)  # pyright: ignore[reportPrivateUsage]
+        return None
+    if source_type is FieldView:
+        field = _FIELD_BY_NAME.get(name)
+        if field is not None:
+            return source._fields.get(field)  # pyright: ignore[reportPrivateUsage]
+        return None
     value: Final[object] = getattr(source, name, None)
     return value
 
@@ -281,9 +296,102 @@ _PROBED_LIMITS: Final = (
 )
 _PROBED_POLICY: Final = ("rpm_limit", "tpm_limit", "session_rpm_limit", "session_tpm_limit")
 
+# Every member of the native limiter's inputs that can produce a rate-limit descriptor when set. A request whose
+# members are all absent here builds no descriptors, so its pre-call cannot check, reserve or refuse anything.
+_AUTH_LIMIT_FIELDS: Final = (
+    "rpm_limit",
+    "tpm_limit",
+    "max_parallel_requests",
+    "budget_throttle_pct",
+    "user_rpm_limit",
+    "user_tpm_limit",
+    "team_rpm_limit",
+    "team_tpm_limit",
+    "team_member_rpm_limit",
+    "team_member_tpm_limit",
+    "end_user_rpm_limit",
+    "end_user_tpm_limit",
+    "organization_rpm_limit",
+    "organization_tpm_limit",
+)
+_METADATA_LIMIT_FIELDS: Final = (
+    "key_model_rpm_limit",
+    "key_model_tpm_limit",
+    "key_model_itpm_limit",
+    "key_model_otpm_limit",
+    "team_model_rpm_limit",
+    "team_model_tpm_limit",
+    "team_model_itpm_limit",
+    "team_model_otpm_limit",
+    "organization_model_rpm_limit",
+    "organization_model_tpm_limit",
+    "project_model_rpm_limit",
+    "project_model_tpm_limit",
+    "project_model_itpm_limit",
+    "project_model_otpm_limit",
+    "end_user_model_rpm_limit",
+    "end_user_model_tpm_limit",
+)
 
-def _rejected(record: object) -> frozenset[str]:
-    return frozenset(record.rejected or ()) if isinstance(record, Record) else frozenset()
+
+def _has_limit_mapping(value: object) -> bool:
+    """Whether a metadata limit mapping carries any limit; anything that is not a mapping is conservatively treated
+    as carrying one so an unexpected shape takes the native pre-call."""
+    if value is None:
+        return False
+    if isinstance(value, Mapping):
+        return any(item is not None for item in value.values())
+    return True
+
+
+def _provably_unlimited(
+    identity: object,
+    limits: object,
+    request: object,
+    metadata: Mapping[str, object],
+    lookups: Mapping[str, object],
+) -> bool:
+    """Whether the native pre-call's descriptor builder is certain to return no descriptors for this request.
+
+    Conservative: any configured or unexpected value (including a rejected record or a non-empty budget) returns
+    False so the full native pre-call keeps its exact semantics, errors and side effects."""
+    if identity is None or limits is None or request is None:
+        return False
+    if _rejected(identity) or _rejected(limits) or _rejected(request):
+        return False
+    for name in _AUTH_LIMIT_FIELDS:
+        if _member(limits, name) is not None:
+            return False
+    if _member(limits, "rpm_limit_type") is not None or _member(limits, "tpm_limit_type") is not None:
+        return False
+    if _member(limits, "managed_agent_policy") is not None or _member(limits, "invoked_agent_policy") is not None:
+        return False
+    if _member(limits, "customer_scopes"):
+        return False
+    if _member(identity, "agent_id") is not None or _member(identity, "invoked_agent_id") is not None:
+        return False
+    if _member(request, "resolved_agent_id") is not None or _member(request, "resolved_agent_error_type") is not None:
+        return False
+    if metadata.get("model_max_budget"):
+        return False
+    for name in _METADATA_LIMIT_FIELDS:
+        if _has_limit_mapping(metadata.get(name)):
+            return False
+    tags: Final = _member(request, "tags") or ()
+    if tags:
+        if _has_limit_mapping(metadata.get("key_tag_rpm_limit")) or lookups.get("tag_limits"):
+            return False
+    deployment: Final = lookups.get("deployment_limits")
+    if isinstance(deployment, Mapping):
+        if any(_has_limit_mapping(group_limits) for group_limits in deployment.values()):
+            return False
+    elif deployment is not None:
+        return False
+    return lookups.get("ptu_ceiling") is None
+
+
+def _rejected(record: object) -> tuple[str, ...]:
+    return (record.rejected or ()) if isinstance(record, Record) else ()
 
 
 def _raise_as_python(raw: object) -> None:
@@ -348,9 +456,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                 return await self._pre_call(data, reads, view, ctx)
             case Hook.post_call_success:
                 response: Final = _member(view, Field.deprecated_response_obj.value)
-                return await self._call(
-                    hook, reads, view, ctx, {"call_id": _call_id(data), "batch": _batch_response(response)}
-                )
+                batch: Final = _batch_response(response)
+                if batch is None and self._nothing_held():
+                    return None
+                return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data), "batch": batch})
             case Hook.post_call_failure:
                 if reporting_nested_tool_call_failure():
                     return None
@@ -366,9 +475,19 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                     },
                 )
             case Hook.log_prepare:
+                if self._nothing_held():
+                    return None
                 return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data)})
             case _:
                 return None
+
+    def _nothing_held(self) -> bool:
+        """Whether this request's native state holds no slot, no enqueued batch reservation and no rate-limit
+        statuses to report, so the post-call hooks would change nothing."""
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
+        stash: Final = get_request_stash()
+        return stash is not None and stash.native_nothing_held
 
     async def _call(
         self,
@@ -387,7 +506,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         returned: Final = await self.bridge.handle(
             hook.value, _fields(view, ctx, reads), call, handle, request=request, inputs=inputs
         )
-        return verdict(returned)
+        return None if returned is None else verdict(returned)
 
     @total_timeout_held()
     async def _pre_call(
@@ -441,6 +560,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         if batch_limiter is not None:
             stash.call_type = call_type
             stash.native_state = state
+            stash.native_nothing_held = False
             prepared: Final = None if auth is None else await _prepared_batch(batch_limiter, data, auth)  # pyright: ignore[reportArgumentType]  # only the batch limiter is keyed by call type
             if isinstance(prepared, Abort):
                 return prepared
@@ -456,26 +576,56 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             mirror_rate_limit_response(self.bridge, state)
             return batch_outcome
         lookups, ceiling = await _lookups(limiter, view, data, ctx)
+        metadata: Final = _auth_metadata(auth)
         stash.call_type = call_type
         stash.native_state = state
+        stash.native_nothing_held = False
+        limiter_request: Final = _member(view, Field.limiter_request.value)
+        hosted: Final = {
+            **common,
+            "metadata": metadata,
+            "lookups": lookups,
+            "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
+        }
+        unlimited: Final = (
+            shared is None
+            and stash.rate_limit_response is None
+            and stash.ptu_ceiling is None
+            and _member(view, Field.rate_limit_statuses.value) is None
+            and _provably_unlimited(
+                _member(view, Field.key_identity.value),
+                _member(view, Field.key_limits.value),
+                limiter_request,
+                metadata,
+                lookups,
+            )
+        )
         try:
+            if unlimited:
+                # No descriptor can be built: skip the hosted pre-call's reservation machinery (its host
+                # callbacks, drive loop and output-cap writes) and record the same empty state directly.
+                return await self._call(
+                    Hook.pre_call, reads, view, ctx, hosted, state=state, request=pre_call_request()
+                )
             return await self._hosted(
                 reads,
                 view,
                 ctx,
-                {
-                    **common,
-                    "metadata": _auth_metadata(auth),
-                    "lookups": lookups,
-                    "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
-                },
+                hosted,
                 state,
                 _PreCallHost(limiter, data, ctx, auth),
             )
         finally:
-            self._stash_descriptors(stash, state, ceiling)
-            stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
+            descriptors: Final = self._stash_descriptors(stash, state, ceiling)
+            stash.socket_turn_owner = _socket_turn_owner(limiter_request)
             mirror_rate_limit_response(self.bridge, state)
+            response: Final = stash.rate_limit_response
+            stash.native_nothing_held = (
+                shared is None
+                and batch_limiter is None
+                and not descriptors
+                and (response is None or not response["statuses"])
+            )
 
     async def _hosted(
         self,
@@ -504,7 +654,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         stash: "RequestRateLimiterStash",
         state: "ParallelRequestLimiterState",
         ceiling: PTUTeamCeiling | None,
-    ) -> None:
+    ) -> tuple["RateLimitDescriptor", ...]:
         descriptors: Final = _descriptors().validate_python(self.bridge.descriptors(state))
         stash.tpm_limited_tags = frozenset(  # rebind-ok: the Python settlement reads the native's tag scopes here
             descriptor["value"]
@@ -516,14 +666,32 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         )
         if ceiling is not None and any(descriptor["key"] == PTU_TEAM_DESCRIPTOR_KEY for descriptor in descriptors):
             stash.ptu_ceiling = ceiling  # rebind-ok: the next pre_call line and settlement read the held ceiling
+        return descriptors
+
+
+_DEPRECATED_KWARGS_FIELD: Final = Field.deprecated_kwargs.value
+_PROJECTED_FIELDS: Final[dict[tuple[frozenset[Field], bool], tuple[str, ...]]] = {}
+
+
+def _projected_fields(reads: frozenset[Field], typed: bool) -> tuple[str, ...]:
+    key: Final = (reads, typed)
+    cached: Final = _PROJECTED_FIELDS.get(key)
+    if cached is not None:
+        return cached
+    projected: Final = reads & (_TYPED_READS if typed else _READS)
+    names: Final = tuple(field.value for field in projected)
+    _PROJECTED_FIELDS[key] = names
+    return names
 
 
 def _fields(view: object, ctx: CallContext[object], reads: frozenset[Field]) -> Mapping[str, object]:
-    projected: Final = reads & (_READS if ctx.call is None or not ctx.call.kind.call_type else _TYPED_READS)
-    return {
-        Field.deprecated_kwargs.value: None,
-        **{field.value: _plain(value) for field in projected if (value := _member(view, field.value)) is not None},
-    }
+    typed: Final = ctx.call is not None and bool(ctx.call.kind.call_type)
+    result: dict[str, object] = {_DEPRECATED_KWARGS_FIELD: None}
+    for name in _projected_fields(reads, typed):
+        value: Final = _member(view, name)
+        if value is not None:
+            result[name] = _plain(value)
+    return result
 
 
 def _streamless(execution: object, head: object) -> object:

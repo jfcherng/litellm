@@ -187,6 +187,10 @@ class AiohttpResponseStream(httpx.AsyncByteStream):
 
 
 class AiohttpTransport(httpx.AsyncBaseTransport):
+    # AsyncHTTPHandler.post may call handle_async_request directly for this
+    # transport when httpx send middleware has nothing to do.
+    _litellm_direct_post: ClassVar[bool] = True
+
     def __init__(
         self,
         client: ClientSession | Callable[[], ClientSession],

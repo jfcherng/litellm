@@ -1,6 +1,5 @@
 from collections.abc import Iterator, Mapping, MutableMapping
 from functools import cache, lru_cache
-from types import MappingProxyType
 from typing import Final, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
@@ -55,11 +54,11 @@ class HiddenParamsModelView(MutableMapping[str, object]):
 def stored_attribute(obj: object, name: str) -> object:
     if not isinstance(obj, BaseModel):
         return getattr(obj, name, None)
-    values: Final[Mapping[str, object]] = MappingProxyType[str, object](vars(obj))
+    values: Final[Mapping[str, object]] = obj.__dict__
     if name in values:
         return values[name]
-    extras: Final[Mapping[str, object]] = obj.__pydantic_extra__ or {}
-    return extras.get(name)
+    extras: Final[Mapping[str, object] | None] = obj.__pydantic_extra__
+    return extras.get(name) if extras is not None else None
 
 
 @cache
@@ -97,9 +96,18 @@ def set_extra_attribute(model: BaseModel, name: str, value: object) -> None:
 def _get_hidden_params_storage(obj: object) -> object | None:
     if isinstance(obj, dict):
         return obj.get(_HIDDEN_PARAMS_ATTR)
-    if isinstance(obj, BaseModel) and _HIDDEN_PARAMS_ATTR in type(obj).__private_attributes__:
-        return getattr(obj, _HIDDEN_PARAMS_ATTR, None)
-    return stored_attribute(obj, _HIDDEN_PARAMS_ATTR)
+    if isinstance(obj, BaseModel):
+        private: Final[Mapping[str, object] | None] = obj.__pydantic_private__
+        if private is not None and _HIDDEN_PARAMS_ATTR in private:
+            return private[_HIDDEN_PARAMS_ATTR]
+        if _HIDDEN_PARAMS_ATTR in type(obj).__private_attributes__:
+            return getattr(obj, _HIDDEN_PARAMS_ATTR, None)
+        values: Final[Mapping[str, object]] = obj.__dict__
+        if _HIDDEN_PARAMS_ATTR in values:
+            return values[_HIDDEN_PARAMS_ATTR]
+        extras: Final[Mapping[str, object] | None] = obj.__pydantic_extra__
+        return extras.get(_HIDDEN_PARAMS_ATTR) if extras is not None else None
+    return getattr(obj, _HIDDEN_PARAMS_ATTR, None)
 
 
 def get_hidden_params_storage(obj: object) -> dict[str, object] | HiddenParams | None:
@@ -124,8 +132,30 @@ def _as_hidden_params_mapping(hidden_params: object | None) -> MutableMapping[st
 
 
 def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
-    hidden_params: Final[object | None] = _get_hidden_params_storage(obj)
-    return _as_hidden_params_mapping(hidden_params)
+    if isinstance(obj, dict):
+        hidden_params: object | None = obj.get(_HIDDEN_PARAMS_ATTR)
+    elif isinstance(obj, BaseModel):
+        private: Final[Mapping[str, object] | None] = obj.__pydantic_private__
+        if private is not None and _HIDDEN_PARAMS_ATTR in private:
+            hidden_params = private[_HIDDEN_PARAMS_ATTR]
+        elif _HIDDEN_PARAMS_ATTR in type(obj).__private_attributes__:
+            hidden_params = getattr(obj, _HIDDEN_PARAMS_ATTR, None)
+        else:
+            values: Final[Mapping[str, object]] = obj.__dict__
+            if _HIDDEN_PARAMS_ATTR in values:
+                hidden_params = values[_HIDDEN_PARAMS_ATTR]
+            else:
+                extras: Final[Mapping[str, object] | None] = obj.__pydantic_extra__
+                hidden_params = extras.get(_HIDDEN_PARAMS_ATTR) if extras is not None else None
+    else:
+        hidden_params = getattr(obj, _HIDDEN_PARAMS_ATTR, None)
+    if isinstance(hidden_params, dict):
+        return cast(  # cast-ok: runtime dict validation preserves dynamically typed legacy storage
+            dict[str, object], hidden_params
+        )
+    if isinstance(hidden_params, HiddenParams):
+        return HiddenParamsModelView(hidden_params)
+    return None
 
 
 _PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])

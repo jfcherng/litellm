@@ -112,6 +112,10 @@ _OBJECT_ITEMS: Final = TypeAdapter(tuple[object, ...])
 def object_mapping(value: object) -> Mapping[str, object] | None:
     """``value`` as a str-keyed mapping, None for anything else. Vendor JSON arrives untyped, so this is the one place
     that turns it into something the rest of the module can read without guessing."""
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            return None
+        return cast(Mapping[str, object], dict(value))
     try:
         return _OBJECT_MAPPING.validate_python(value)
     except ValidationError:
@@ -119,8 +123,10 @@ def object_mapping(value: object) -> Mapping[str, object] | None:
 
 
 def object_items(value: object) -> tuple[object, ...]:
-    if isinstance(value, (str, bytes, Mapping)):
+    if value is None or isinstance(value, (str, bytes, Mapping, int, float)):
         return ()
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
     try:
         return _OBJECT_ITEMS.validate_python(value)
     except ValidationError:

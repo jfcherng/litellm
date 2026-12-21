@@ -2727,7 +2727,7 @@ def strip_empty_content_blocks_from_anthropic_messages(
 def _is_empty_text_block(block: object, from_user: bool) -> bool:
     match block:
         case {"type": "text", "text": str() as text}:
-            return not text.strip()
+            return not text or text.isspace()
         case {"type": "text", "text": object()}:
             return not from_user
         case {"type": "text"}:
@@ -2748,7 +2748,7 @@ def is_empty_thinking_block(block: object) -> bool:
     if not isinstance(block, dict) or block.get("type") != "thinking":
         return False
     thinking: Final = block.get("thinking")
-    return not isinstance(thinking, str) or not thinking.strip()
+    return not isinstance(thinking, str) or not thinking or thinking.isspace()
 
 
 def is_empty_unsigned_thinking_block(block: object) -> bool:

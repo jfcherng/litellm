@@ -170,12 +170,32 @@ def declared_authenticating_provider(model: str | None, custom_llm_provider: str
     return declared if declared in PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO else None
 
 
+def _known_provider_prefix(provider: str) -> bool:
+    return (
+        provider in litellm.provider_list
+        or JSONProviderRegistry.exists(provider)
+        or is_registered_custom_provider(provider)
+    )
+
+
+def _hosted_vllm_metadata_resolution(model: object, custom_llm_provider: str | None) -> str | None:
+    """The bare model for a hosted_vllm-prefixed model whose provider resolves to hosted_vllm."""
+    if type(model) is not str or custom_llm_provider != "hosted_vllm" or not model.startswith("hosted_vllm/"):
+        return None
+    if not _known_provider_prefix("hosted_vllm"):
+        return None
+    return model[len("hosted_vllm/") :]
+
+
 def resolve_model_and_provider_for_metadata(
     model: str, custom_llm_provider: str | None = None, api_base: str | None = None
 ) -> tuple[str, str]:
     declared: Final = declared_authenticating_provider(model, custom_llm_provider)
     if declared is not None:
         return model.removeprefix(f"{declared}/"), declared
+    hosted_vllm_model: Final = _hosted_vllm_metadata_resolution(model, custom_llm_provider)
+    if hosted_vllm_model is not None:
+        return hosted_vllm_model, "hosted_vllm"
     resolved_model, resolved_provider, _, _ = get_llm_provider(
         model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
     )
@@ -188,6 +208,8 @@ def inferred_provider(model: str | None) -> str | None:
     declared: Final = declared_authenticating_provider(model)
     if declared is not None:
         return declared
+    if type(model) is str and model.startswith("hosted_vllm/") and _known_provider_prefix("hosted_vllm"):
+        return "hosted_vllm"
     try:
         return get_llm_provider(model=model)[1]
     except Exception:  # noqa: BLE001  # get_llm_provider raises for an unknown name, which then has no provider
@@ -251,6 +273,28 @@ def _get_llm_provider(
                 api_base = litellm_params.api_base
                 api_key = litellm_params.api_key
 
+        if (
+            custom_llm_provider == "hosted_vllm"
+            and not azure_chat_has_explicit_entra
+            and type(model) is str
+            and (api_base is None or type(api_base) is str)
+            and (api_key is None or type(api_key) is str)
+        ):
+            # hosted_vllm's provider info is the caller's explicit base/key (env is the only
+            # fallback), so the rest of the resolution is deterministic given provider_list.
+            model_prefix, separator, _ = model.partition("/")
+            if model_prefix not in ("azure", "cohere", "anthropic"):
+                full_model: Final = model if (separator and model_prefix == "hosted_vllm") else f"hosted_vllm/{model}"
+                if (
+                    "/" in full_model
+                    and not JSONProviderRegistry.exists("hosted_vllm")
+                    and "hosted_vllm" in litellm.provider_list
+                    and "hosted_vllm" not in litellm.model_list_set
+                ):
+                    resolved_base: Final = api_base or get_secret_str("HOSTED_VLLM_API_BASE")
+                    resolved_key: Final = api_key or get_secret_str("HOSTED_VLLM_API_KEY") or "fake-api-key"
+                    return full_model.split("/", 1)[1], "hosted_vllm", resolved_key, resolved_base
+
         dynamic_api_key = None
         # check if llm provider provided
         # AZURE AI-Studio Logic - Azure AI Studio supports AZURE/Cohere
@@ -282,8 +326,8 @@ def _get_llm_provider(
             return model, custom_llm_provider, dynamic_api_key, api_base
 
         # Check JSON-configured providers FIRST (before enum-based provider_list)
-        provider_prefix: Final = model.split("/", 1)[0]
-        if len(model.split("/")) > 1 and JSONProviderRegistry.exists(provider_prefix):
+        provider_prefix, has_slash, model_name_part = model.partition("/")
+        if has_slash and JSONProviderRegistry.exists(provider_prefix):
             return _get_openai_compatible_provider_info(
                 model=model,
                 api_base=api_base,
@@ -295,12 +339,7 @@ def _get_llm_provider(
 
         # check if llm provider part of model name
 
-        if (
-            model.split("/", 1)[0] in litellm.provider_list
-            and model.split("/", 1)[0] not in litellm.model_list_set
-            and len(model.split("/"))
-            > 1  # handle edge case where user passes in `litellm --model mistral` https://github.com/BerriAI/litellm/issues/1351
-        ):
+        if provider_prefix in litellm.provider_list and provider_prefix not in litellm.model_list_set and has_slash:
             return _get_openai_compatible_provider_info(
                 model=model,
                 api_base=api_base,
@@ -309,16 +348,16 @@ def _get_llm_provider(
                 litellm_params=litellm_params,
                 azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
-        elif model.split("/", 1)[0] in litellm.provider_list:
-            custom_llm_provider = model.split("/", 1)[0]
-            model = model.split("/", 1)[1]
+        elif provider_prefix in litellm.provider_list:
+            custom_llm_provider = provider_prefix
+            model = model_name_part
             if api_base is not None and not isinstance(api_base, str):
                 raise Exception(f"api base needs to be a string. api_base={api_base}")
             if dynamic_api_key is not None and not isinstance(dynamic_api_key, str):
                 raise Exception(f"dynamic_api_key needs to be a string. Got type={type(dynamic_api_key).__name__}")
             return model, custom_llm_provider, dynamic_api_key, api_base
-        if "/" in model and is_registered_custom_provider(provider_prefix):
-            return model.split("/", 1)[1], provider_prefix, dynamic_api_key, api_base
+        if has_slash and is_registered_custom_provider(provider_prefix):
+            return model_name_part, provider_prefix, dynamic_api_key, api_base
         # check if api base is a known openai compatible endpoint
         if api_base:
             for endpoint in litellm.openai_compatible_endpoints:

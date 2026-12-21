@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Final, Literal, SupportsFloat, SupportsIndex, TypedDict, cast
 
@@ -14,7 +15,9 @@ from typing_extensions import Buffer, ReadOnly
 import litellm
 from litellm._internal_context import current_billing_time
 from litellm._logging import verbose_logger
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
 from litellm.types.llms.base import CachedTokensDetails, LiteLLMBaseModel
 from litellm.types.utils import (
@@ -136,6 +139,11 @@ def get_web_search_requests_from_usage(usage: Usage) -> int | None:
     ``SafeAttributeModel``), so direct attribute access can raise
     ``AttributeError``; ``getattr`` with a default is required here.
     """
+    if isinstance(usage, Usage):
+        server_tool_use = usage.__dict__.get("server_tool_use")
+        if server_tool_use is None:
+            return None
+        return get_web_search_requests(server_tool_use)
     return get_web_search_requests(getattr(usage, "server_tool_use", None))
 
 
@@ -494,23 +502,44 @@ class PromptTokensDetailsResult(TypedDict):
 
 
 def parse_prompt_tokens_details(usage: Usage) -> PromptTokensDetailsResult:
-    cache_hit_tokens: Final = cast(int | None, getattr(usage.prompt_tokens_details, "cached_tokens", 0)) or 0
+    prompt_details: Final = usage.prompt_tokens_details
+    if prompt_details is None:
+        return PromptTokensDetailsResult(
+            cache_hit_tokens=0,
+            cache_hit_audio_tokens=0,
+            cached_text_tokens=0,
+            cached_audio_tokens=0,
+            cached_image_tokens=0,
+            has_cached_tokens_details=False,
+            cache_creation_tokens=0,
+            cache_creation_token_details=None,
+            text_tokens=0,
+            audio_tokens=0,
+            image_tokens=0,
+            video_tokens=0,
+            character_count=0,
+            image_count=0,
+            video_length_seconds=0.0,
+            audio_length_seconds=0.0,
+            query_count=0,
+        )
+    cache_hit_tokens: Final = cast(int | None, getattr(prompt_details, "cached_tokens", 0)) or 0
     cache_creation_tokens: Final = (
         cast(
             int | None,
-            getattr(usage.prompt_tokens_details, "cache_write_tokens", 0)
-            or getattr(usage.prompt_tokens_details, "cache_creation_tokens", 0),
+            getattr(prompt_details, "cache_write_tokens", 0)
+            or getattr(prompt_details, "cache_creation_tokens", 0),
         )
         or 0
     )
     cache_creation_token_details: Final = (
         cast(
             CacheCreationTokenDetails | None,
-            getattr(usage.prompt_tokens_details, "cache_creation_token_details", None),
+            getattr(prompt_details, "cache_creation_token_details", None),
         )
         or None
     )
-    cached_tokens_details: Final = getattr(usage.prompt_tokens_details, "cached_tokens_details", None)
+    cached_tokens_details: Final = getattr(prompt_details, "cached_tokens_details", None)
     cached_audio_tokens: Final = min(
         _get_token_detail_value(cached_tokens_details, "audio_tokens") or 0, cache_hit_tokens
     )
@@ -524,44 +553,44 @@ def parse_prompt_tokens_details(usage: Usage) -> PromptTokensDetailsResult:
     )
     text_tokens: Final = max(
         (
-            cast(int | None, getattr(usage.prompt_tokens_details, "text_tokens", None))
+            cast(int | None, getattr(prompt_details, "text_tokens", None))
             or 0  # default to prompt tokens, if this field is not set
         )
         - cached_text_tokens,
         0,
     )
     audio_tokens: Final = max(
-        (cast(int | None, getattr(usage.prompt_tokens_details, "audio_tokens", 0)) or 0) - cached_audio_tokens,
+        (cast(int | None, getattr(prompt_details, "audio_tokens", 0)) or 0) - cached_audio_tokens,
         0,
     )
     image_tokens: Final = max(
-        (cast(int | None, getattr(usage.prompt_tokens_details, "image_tokens", 0)) or 0) - cached_image_tokens,
+        (cast(int | None, getattr(prompt_details, "image_tokens", 0)) or 0) - cached_image_tokens,
         0,
     )
-    video_tokens: Final = _coerce_token_count(getattr(usage.prompt_tokens_details, "video_tokens", 0))
+    video_tokens: Final = _coerce_token_count(getattr(prompt_details, "video_tokens", 0))
     character_count: Final = (
         cast(
             int | None,
-            getattr(usage.prompt_tokens_details, "character_count", 0),
+            getattr(prompt_details, "character_count", 0),
         )
         or 0
     )
-    image_count: Final = cast(int | None, getattr(usage.prompt_tokens_details, "image_count", 0)) or 0
+    image_count: Final = cast(int | None, getattr(prompt_details, "image_count", 0)) or 0
     video_length_seconds: Final = (
         cast(
             float | None,
-            getattr(usage.prompt_tokens_details, "video_length_seconds", 0),
+            getattr(prompt_details, "video_length_seconds", 0),
         )
         or 0.0
     )
     audio_length_seconds: Final = (
         cast(
             float | None,
-            getattr(usage.prompt_tokens_details, "audio_length_seconds", 0),
+            getattr(prompt_details, "audio_length_seconds", 0),
         )
         or 0.0
     )
-    query_count: Final = _coerce_token_count(getattr(usage.prompt_tokens_details, "query_count", 0))
+    query_count: Final = _coerce_token_count(getattr(prompt_details, "query_count", 0))
 
     return PromptTokensDetailsResult(
         cache_hit_tokens=cache_hit_tokens,
@@ -593,35 +622,49 @@ class CompletionTokensDetailsResult(TypedDict):
 
 
 def parse_completion_tokens_details(usage: Usage) -> CompletionTokensDetailsResult:
+    completion_details: Final = usage.completion_tokens_details
+    if completion_details is None:
+        return CompletionTokensDetailsResult(
+            audio_tokens=0,
+            text_tokens=text_tokens_without_nested_reasoning(
+                completion_tokens=usage.completion_tokens,
+                text_tokens=0,
+                reasoning_tokens=0,
+                other_modality_tokens=0,
+            ),
+            reasoning_tokens=0,
+            image_tokens=0,
+            video_tokens=0,
+        )
     audio_tokens: Final = (
         cast(
             int | None,
-            getattr(usage.completion_tokens_details, "audio_tokens", 0),
+            getattr(completion_details, "audio_tokens", 0),
         )
         or 0
     )
     reported_text_tokens: Final = (
         cast(
             int | None,
-            getattr(usage.completion_tokens_details, "text_tokens", None),
+            getattr(completion_details, "text_tokens", None),
         )
         or 0  # default to completion tokens, if this field is not set
     )
     reasoning_tokens: Final = (
         cast(
             int | None,
-            getattr(usage.completion_tokens_details, "reasoning_tokens", 0),
+            getattr(completion_details, "reasoning_tokens", 0),
         )
         or 0
     )
     image_tokens: Final = (
         cast(
             int | None,
-            getattr(usage.completion_tokens_details, "image_tokens", 0),
+            getattr(completion_details, "image_tokens", 0),
         )
         or 0
     )
-    video_tokens: Final = _coerce_token_count(getattr(usage.completion_tokens_details, "video_tokens", 0))
+    video_tokens: Final = _coerce_token_count(getattr(completion_details, "video_tokens", 0))
     text_tokens: Final = text_tokens_without_nested_reasoning(
         completion_tokens=usage.completion_tokens,
         text_tokens=reported_text_tokens,
@@ -970,6 +1013,27 @@ def billed_quantities(usage: Usage) -> RustTokenUsage:
     return RustTokenUsage(billed_usage(usage))
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _Row:
+    row: Mapping[str, object]
+
+    def __hash__(self) -> int:
+        return id(self.row)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Row) and other.row is self.row
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _prices_at(_version: ModelCostVersion, row: _Row, provider: str | None) -> RustPrices:
+    return RustPrices(row.row, provider)
+
+
+def prices_for(row: Mapping[str, object], provider: str | None) -> RustPrices:
+    """``RustPrices`` for ``row``, built once per row object and cost map version."""
+    return _prices_at(model_cost_version(), _Row(row), provider)
+
+
 def call_context(
     service_tier: str | None,
     data_residency: str | None,
@@ -1023,7 +1087,7 @@ def generic_cost_per_token(
     row: Final = (
         get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
     )
-    priced: Final = RustPrices(row, custom_llm_provider).calculate(
+    priced: Final = prices_for(row, custom_llm_provider).calculate(
         billed_quantities(usage),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -1128,7 +1192,7 @@ def _cost_map_billed_rates(
     vertex_location: str | None,
     current_time: datetime | None,
 ) -> BilledTokenRates:
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -1235,10 +1299,18 @@ def get_token_type_cost_breakdown(
     if rates is None:
         return TokenTypeCostBreakdown(0.0, 0.0, 0.0)
 
-    cache_read_tokens, cached_audio_tokens, cache_creation_tokens, cache_creation_token_details = _cache_token_counts(
-        usage
+    parsed_prompt_tokens = parse_prompt_tokens_details(usage) if usage.prompt_tokens_details is not None else None
+    cache_read_tokens = (parsed_prompt_tokens["cache_hit_tokens"] if parsed_prompt_tokens is not None else 0) or _coerce_token_count(
+        getattr(usage, "_cache_read_input_tokens", 0)
     )
-    cached_image_tokens: Final = parse_prompt_tokens_details(usage)["cached_image_tokens"]
+    cached_audio_tokens = parsed_prompt_tokens["cache_hit_audio_tokens"] if parsed_prompt_tokens is not None else 0
+    cache_creation_tokens = (
+        parsed_prompt_tokens["cache_creation_tokens"] if parsed_prompt_tokens is not None else 0
+    ) or _coerce_token_count(getattr(usage, "_cache_creation_input_tokens", 0))
+    cache_creation_token_details = (
+        parsed_prompt_tokens["cache_creation_token_details"] if parsed_prompt_tokens is not None else None
+    )
+    cached_image_tokens: Final = parsed_prompt_tokens["cached_image_tokens"] if parsed_prompt_tokens is not None else 0
     image_cache_read_rate: Final = (
         rates.cache_read_input_image_token_cost
         if rates.cache_read_input_image_token_cost is not None
@@ -1282,7 +1354,7 @@ def calculate_prompt_caching_savings(
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
     biller saw them rather than at the later spend write.
     """
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, billed_at),
     )

@@ -10,12 +10,15 @@ def has_attributes(
     shape: type[_Shape],
     *names: str,
 ) -> TypeIs[_Shape]:  # guard-ok: hasattr sees what __getattr__ serves, which Protocol isinstance skips on 3.12+
-    return all(hasattr(value, name) for name in names)
+    for name in names:
+        if not hasattr(value, name):
+            return False
+    return True
 
 
 def require_attributes(value: object, shape: type[_Shape], *names: str) -> _Shape:
-    if has_attributes(value, shape, *names):
-        return value
     for name in names:
-        getattr(value, name)
-    raise AttributeError(f"{type(value).__name__!r} object lacks {names!r}")
+        if not hasattr(value, name):
+            getattr(value, name)  # raises the same AttributeError as the unchecked read did
+            raise AttributeError(f"{type(value).__name__!r} object lacks {names!r}")
+    return value

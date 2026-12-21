@@ -5677,6 +5677,24 @@ class ProxyLogging:
                     raise e
         return response
 
+    @staticmethod
+    def _iterator_override_is_noop(
+        callback: object,
+        user_api_key_dict: UserAPIKeyAuth,
+        request_data: Mapping[str, object],
+    ) -> bool:
+        """Whether a built-in iterator hook declares it changes nothing on this request.
+
+        Only callbacks that define ``_streaming_iterator_hook_is_noop`` can say so; any other callback (a guardrail,
+        a user CustomLogger) always keeps its streaming layer. A check that raises keeps the layer as well."""
+        check: Final = getattr(type(callback), "_streaming_iterator_hook_is_noop", None)
+        if check is None:
+            return False
+        try:
+            return bool(check(callback, user_api_key_dict, request_data))
+        except Exception:
+            return False
+
     async def async_post_call_streaming_iterator_hook(
         self,
         response,
@@ -5692,12 +5710,21 @@ class ProxyLogging:
         """
         caps: Final = ProxyLogging.callback_capabilities()
         post_call_pipelines: Final = _streamable_post_call_pipelines(request_data, user_api_key_dict)
+        noop_overrides: Final = {
+            id(callback)
+            for callback, kind in caps.iterator_overrides
+            if kind == "override"
+            and not isinstance(callback, CustomGuardrail)
+            and ProxyLogging._iterator_override_is_noop(callback, user_api_key_dict, request_data)
+        }
         # Fast path: no real overrides. Internal proxy CustomLogger callbacks
         # (e.g. _PROXY_CacheControlCheck, ManagedFiles) inherit the default
-        # ``async for chunk: yield chunk`` body, so wrapping the iterator
-        # through each of them adds N pass-through trampolines per chunk for
-        # zero behavior change. Skip the chain entirely and stream through.
-        if not caps.iterator_overrides and not post_call_pipelines:
+        # ``async for chunk: yield chunk`` body, or declare they change nothing
+        # on this request (MessageThreadOwnership, ResponsesIDSecurity on routes
+        # they do not serve), so wrapping the iterator through each of them adds
+        # N pass-through trampolines per chunk for zero behavior change. Skip the
+        # chain entirely and stream through.
+        if not post_call_pipelines and all(id(callback) in noop_overrides for callback, _ in caps.iterator_overrides):
             try:
                 async for chunk in response:
                     yield chunk
@@ -5722,10 +5749,14 @@ class ProxyLogging:
         running_overrides: Final = tuple(
             (callback, kind)
             for callback, kind in caps.iterator_overrides
-            if not isinstance(callback, CustomGuardrail)
-            or (
-                callback.guardrail_name not in pipeline_gated_names
-                and callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call) is True
+            if id(callback) not in noop_overrides
+            and (
+                not isinstance(callback, CustomGuardrail)
+                or (
+                    callback.guardrail_name not in pipeline_gated_names
+                    and callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call)
+                    is True
+                )
             )
         )
         drops_token_ids: Final = bool(post_call_pipelines) or any(

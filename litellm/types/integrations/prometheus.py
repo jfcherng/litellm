@@ -1,5 +1,6 @@
 import re
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum
 from types import MappingProxyType
@@ -49,16 +50,7 @@ _sanitize_prometheus_label_name = sanitize_prometheus_label_name
 _PROMETHEUS_LABEL_VALUE_TRANSLATE_V1: Final = str.maketrans("\n", " ", "\r\u2028\u2029")
 
 
-def sanitize_prometheus_label_value(value: object | None) -> str | None:
-    """
-    Same semantics as :func:`_sanitize_prometheus_label_value`, implemented with
-    ``str.translate`` plus a single escape pass instead of chained ``replace``.
-    """
-    if value is None:
-        return None
-
-    str_value: Final[str] = value if isinstance(value, str) else str(value)
-
+def _sanitize_prometheus_label_value_uncached(str_value: str) -> str:
     cleaned: Final = str_value.translate(_PROMETHEUS_LABEL_VALUE_TRANSLATE_V1)
     if "\\" not in cleaned and '"' not in cleaned:
         return cleaned
@@ -73,6 +65,26 @@ def sanitize_prometheus_label_value(value: object | None) -> str | None:
         else:
             append(ch)
     return "".join(parts)
+
+
+@lru_cache(maxsize=4096)
+def _sanitize_prometheus_label_value_cached(str_value: str) -> str:
+    return _sanitize_prometheus_label_value_uncached(str_value)
+
+
+def sanitize_prometheus_label_value(value: object | None) -> str | None:
+    """
+    Same semantics as :func:`_sanitize_prometheus_label_value`, implemented with
+    ``str.translate`` plus a single escape pass instead of chained ``replace``.
+    """
+    if value is None:
+        return None
+
+    str_value: Final[str] = value if isinstance(value, str) else str(value)
+    try:
+        return _sanitize_prometheus_label_value_cached(str_value)
+    except TypeError:
+        return _sanitize_prometheus_label_value_uncached(str_value)
 
 
 _sanitize_prometheus_label_value = sanitize_prometheus_label_value
@@ -1092,6 +1104,32 @@ _USER_API_KEY_LABEL_VALUE_INIT_ALIASES: Final[Mapping[str, str]] = MappingProxyT
 )
 
 
+_USER_API_KEY_LABEL_FIELDS_CACHE: dict[type, tuple[tuple[str, ...], tuple[tuple[str, object, bool], ...], frozenset[str]]] = {}
+_USER_API_KEY_LABEL_FIELD_NAMES_CACHE: dict[type, tuple[str, ...]] = {}
+_USER_API_KEY_LABEL_DEFAULTS_CACHE: dict[type, dict[str, object]] = {}
+_EMPTY_LABEL_VALUES: Final[Mapping[str, str]] = MappingProxyType({})
+
+
+def _user_api_key_label_fields_meta(
+    cls: type,
+) -> tuple[tuple[str, ...], tuple[tuple[str, object, bool], ...], frozenset[str]]:
+    class_fields = fields(cls)
+    field_names = tuple(f.name for f in class_fields)
+    entries = tuple(
+        (f.name, f.default_factory, True) if f.default_factory is not MISSING else (f.name, f.default, False)
+        for f in class_fields
+    )
+    return field_names, entries, frozenset(field_names)
+
+
+def _user_api_key_label_field_names(cls: type) -> tuple[str, ...]:
+    names = _USER_API_KEY_LABEL_FIELD_NAMES_CACHE.get(cls)
+    if names is None:
+        names = tuple(f.name for f in fields(cls))
+        _USER_API_KEY_LABEL_FIELD_NAMES_CACHE[cls] = names
+    return names
+
+
 @dataclass(frozen=True, init=False)
 class UserAPIKeyLabelValues:
     """
@@ -1148,36 +1186,50 @@ class UserAPIKeyLabelValues:
         Match former Pydantic behavior: unknown keys are ignored; ``api_key_hash`` maps to
         ``hashed_api_key``. This supports ``**standard_logging_payload`` in tests.
         """
-        field_names: Final = {f.name for f in fields(self)}
-        merged: Final[dict[str, object]] = {}
-        for f in fields(self):
-            if f.default_factory is not MISSING:
-                merged[f.name] = f.default_factory()
-            else:
-                merged[f.name] = f.default
+        cls = type(self)
+        meta = _USER_API_KEY_LABEL_FIELDS_CACHE.get(cls)
+        if meta is None:
+            meta = _user_api_key_label_fields_meta(cls)
+            _USER_API_KEY_LABEL_FIELDS_CACHE[cls] = meta
+        field_names, entries, name_set = meta
+        defaults: Final = _USER_API_KEY_LABEL_DEFAULTS_CACHE.get(cls)
+        if defaults is None:
+            defaults = {name: (default() if is_factory else default) for name, default, is_factory in entries}
+            _USER_API_KEY_LABEL_DEFAULTS_CACHE[cls] = defaults
+        merged: Final[dict[str, object]] = defaults.copy()
 
-        for k, v in dict[str, object](kwargs).items():
-            if k in field_names:
-                merged[k] = v
-                continue
-            canon = _USER_API_KEY_LABEL_VALUE_INIT_ALIASES.get(k)
-            if canon is not None and canon in field_names:
-                merged[canon] = v
+        if kwargs:
+            for k, v in kwargs.items():
+                if k in name_set:
+                    merged[k] = v
+                    continue
+                canon = _USER_API_KEY_LABEL_VALUE_INIT_ALIASES.get(k)
+                if canon is not None and canon in name_set:
+                    merged[canon] = v
 
-        for f in fields(self):
-            object.__setattr__(self, f.name, merged[f.name])
+        for name in field_names:
+            object.__setattr__(self, name, merged[name])
         self.__post_init__()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "tags", tuple(self.tags))
-        if self.stream is not None:
-            object.__setattr__(self, "stream", str(self.stream))
-        _cmd: Final = dict(self.custom_metadata_labels)
-        object.__setattr__(
-            self,
-            "custom_metadata_labels",
-            MappingProxyType(_cmd),
-        )
+        tags: Final = self.tags
+        if type(tags) is not tuple:
+            object.__setattr__(self, "tags", tuple(tags))
+        stream: Final = self.stream
+        if stream is not None and type(stream) is not str:
+            object.__setattr__(self, "stream", str(stream))
+        cmd: Final = self.custom_metadata_labels
+        if not cmd:
+            object.__setattr__(self, "custom_metadata_labels", _EMPTY_LABEL_VALUES)
+        else:
+            object.__setattr__(
+                self,
+                "custom_metadata_labels",
+                MappingProxyType(dict(cmd)),
+            )
+
+    def __replace__(self, **changes: object) -> "UserAPIKeyLabelValues":
+        return replace_label_values(self, **changes)
 
     def __repr__(self) -> str:
         # Perf: this object is constructed on every Prometheus logging path; verbose
@@ -1188,10 +1240,33 @@ class UserAPIKeyLabelValues:
 
     def model_dump(self) -> dict[str, object]:
         """Same shape as the former Pydantic ``model_dump()`` (plain dict, list tags)."""
-        d: Final[dict[str, object]] = {f.name: getattr(self, f.name) for f in fields(self)}
+        d: Final[dict[str, object]] = self.__dict__.copy()
         d["tags"] = list(self.tags)
         d["custom_metadata_labels"] = dict(self.custom_metadata_labels)
         return d
+
+
+def replace_label_values(values: UserAPIKeyLabelValues, **changes: object) -> UserAPIKeyLabelValues:
+    """Fast ``dataclasses.replace`` for UserAPIKeyLabelValues: copies the field dict and patches the named fields."""
+    cls: Final = type(values)
+    meta: Final = _USER_API_KEY_LABEL_FIELDS_CACHE.get(cls)
+    if meta is None:
+        meta = _user_api_key_label_fields_meta(cls)
+        _USER_API_KEY_LABEL_FIELDS_CACHE[cls] = meta
+    name_set: Final = meta[2]
+    new: Final = object.__new__(cls)
+    fields_dict: Final[dict[str, object]] = values.__dict__.copy()
+    post_init = False
+    for key, value in changes.items():
+        if key not in name_set:
+            raise TypeError(f"unexpected field {key!r} for {cls.__name__}")
+        fields_dict[key] = value
+        if key in ("tags", "stream", "custom_metadata_labels"):
+            post_init = True
+    new.__dict__.update(fields_dict)
+    if post_init:
+        new.__post_init__()
+    return new
 
 
 @dataclass

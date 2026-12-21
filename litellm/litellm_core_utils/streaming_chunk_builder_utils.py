@@ -70,6 +70,7 @@ from litellm.types.utils import (
     TextCompletionResponse,
     UnreportedUsage,
     Usage,
+    _model_getattr,
 )
 from litellm.utils import get_base_model_from_metadata, print_verbose, token_counter
 
@@ -147,11 +148,166 @@ def has_stream_cost_without_token_usage(logging_obj: "Logging") -> bool:
     )
 
 
+_MISSING: Final = object()
+_EMPTY_MAP: Final = MappingProxyType({})
+_CLASS_ATTR_FALLBACK: dict[tuple[type, str], bool] = {}
+
+
+def _class_needs_attr_fallback(cls: type, name: str) -> bool:
+    key: Final = (cls, name)
+    cached: Final = _CLASS_ATTR_FALLBACK.get(key)
+    if cached is not None:
+        return cached
+    needs: Final = any(name in base.__dict__ for base in cls.__mro__)
+    if not needs:
+        getter: Final = getattr(cls, "__getattr__", None)
+        needs = getter is not None and getter is not BaseModel.__getattr__ and getter is not _model_getattr
+    _CLASS_ATTR_FALLBACK[key] = needs
+    return needs
+
+
+_FAST_STATE_MODELS: Final = (ModelResponseStream, StreamingChoices, Delta, Usage, ModelResponse)
+
+
+def _field_or_missing(value: object, name: str) -> object:
+    """Attribute or mapping-key lookup that returns ``_MISSING`` when absent.
+
+    Pydantic models keep fields in ``__dict__``/``__pydantic_extra__``/
+    ``__pydantic_private__``; reading them directly avoids pydantic's
+    ``__getattr__`` on hot missing-field probes (e.g. stream chunks without
+    ``usage``).
+    """
+    if isinstance(value, BaseModel):
+        found = value.__dict__.get(name, _MISSING)
+        if found is not _MISSING:
+            return found
+        extra: Final = value.__pydantic_extra__
+        if extra is not None:
+            found = extra.get(name, _MISSING)
+            if found is not _MISSING:
+                return found
+        private: Final = value.__pydantic_private__
+        if private is not None:
+            found = private.get(name, _MISSING)
+            if found is not _MISSING:
+                return found
+        cls: Final = type(value)
+        if cls in _FAST_STATE_MODELS:
+            return _MISSING
+        if _class_needs_attr_fallback(cls, name):
+            try:
+                return getattr(value, name)
+            except AttributeError:
+                return _MISSING
+        return _MISSING
+    if isinstance(value, dict):
+        return cast(Mapping[str, object], value).get(name, _MISSING)  # cast-ok: chunk dicts are untyped JSON
+    if isinstance(value, Mapping):
+        return cast(Mapping[str, object], value).get(name, _MISSING)
+    if value is None:
+        return _MISSING
+    try:
+        return getattr(value, name)
+    except AttributeError:
+        return _MISSING
+
+
+def _field_of(value: object, name: str) -> object:
+    if isinstance(value, BaseModel):
+        found = value.__dict__.get(name, _MISSING)
+        if found is not _MISSING:
+            return found
+        extra: Final = value.__pydantic_extra__
+        if extra is not None:
+            found = extra.get(name, _MISSING)
+            if found is not _MISSING:
+                return found
+        private: Final = value.__pydantic_private__
+        if private is not None:
+            found = private.get(name, _MISSING)
+            if found is not _MISSING:
+                return found
+        cls: Final = type(value)
+        if cls in _FAST_STATE_MODELS:
+            return None
+        if _class_needs_attr_fallback(cls, name):
+            return getattr(value, name, None)
+        return None
+    if isinstance(value, dict):
+        return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
+    if isinstance(value, Mapping):
+        return cast(Mapping[str, object], value).get(name)
+    if value is None:
+        return None
+    return getattr(value, name, None)
+
+
+def _hidden_params_of(chunk: object) -> Mapping[str, object] | None:
+    cls: Final = type(chunk)
+    if cls is ModelResponseStream or cls is ModelResponse:
+        private: Final = chunk.__pydantic_private__  # pyright: ignore[reportAttributeAccessIssue]  # narrowed by cls
+        if private is not None:
+            hidden = private.get("_hidden_params", _MISSING)
+            if hidden is not _MISSING:
+                if hidden is None:
+                    return None
+                if isinstance(hidden, dict):
+                    return hidden
+                return get_hidden_params(chunk)
+    if isinstance(chunk, BaseModel):
+        private = chunk.__pydantic_private__
+        if private is not None:
+            hidden = private.get("_hidden_params", _MISSING)
+            if hidden is not _MISSING:
+                if hidden is None:
+                    return None
+                if isinstance(hidden, dict):
+                    return hidden
+                return get_hidden_params(chunk)
+    if isinstance(chunk, Mapping):
+        hidden = cast(Mapping[str, object], chunk).get("_hidden_params")
+        if isinstance(hidden, Mapping):
+            return hidden
+        if hidden is None:
+            return None
+        return get_hidden_params(chunk)
+    hidden = _field_of(chunk, "_hidden_params")
+    if hidden is None:
+        return None
+    if isinstance(hidden, dict):
+        return hidden
+    return get_hidden_params(chunk)
+
+
 def _reported_usage_from_chunk(chunk: object) -> object:
-    reported: Final = chunk_usage(chunk)
+    if type(chunk) is ModelResponseStream:
+        extra = chunk.__pydantic_extra__
+        reported: object = extra.get("usage") if extra is not None else None
+        if reported is not None and not isinstance(reported, UnreportedUsage):
+            return reported
+        private = chunk.__pydantic_private__
+        hidden = private.get("_hidden_params") if private is not None else None
+        if type(hidden) is dict:
+            hidden_usage: object = hidden.get("usage")
+        else:
+            hidden_map = _hidden_params_of(chunk)
+            hidden_usage = hidden_map.get("usage") if hidden_map is not None else None
+        return None if isinstance(hidden_usage, UnreportedUsage) else hidden_usage
+    if isinstance(chunk, BaseModel):
+        extra = chunk.__pydantic_extra__
+        if extra is not None and "usage" in extra:
+            reported = extra["usage"]
+        else:
+            reported = chunk.__dict__.get("usage")
+            if reported is None and _class_needs_attr_fallback(type(chunk), "usage"):
+                reported = getattr(chunk, "usage", None)
+    elif isinstance(chunk, Mapping):
+        reported = chunk_usage(chunk)
+    else:
+        reported = getattr(chunk, "usage", None)
     if reported is not None and not isinstance(reported, UnreportedUsage):
         return reported
-    hidden: Final = get_hidden_params(chunk)
+    hidden = _hidden_params_of(chunk)
     usage: Final[object] = hidden.get("usage") if hidden is not None else None
     return None if isinstance(usage, UnreportedUsage) else usage
 
@@ -161,14 +317,16 @@ def chunk_has_reported_usage(chunk: object) -> bool:
 
 
 def _choice_has_annotations(choice: object) -> bool:
-    choice_map: Final = as_str_mapping(choice)
-    delta: Final[object] = choice_map.get("delta") if choice_map is not None else getattr(choice, "delta", None)
+    if isinstance(choice, Mapping):
+        delta: object = cast(Mapping[str, object], choice).get("delta")
+    else:
+        delta = _field_of(choice, "delta")
     if delta is None:
         return False
-    delta_map: Final = as_str_mapping(delta)
-    annotations: Final[object] = (
-        delta_map.get("annotations") if delta_map is not None else getattr(delta, "annotations", None)
-    )
+    if isinstance(delta, Mapping):
+        annotations: object = cast(Mapping[str, object], delta).get("annotations")
+    else:
+        annotations = _field_of(delta, "annotations")
     return bool(annotations)
 
 
@@ -424,22 +582,18 @@ class ChunkProcessor:
 
         first_chunk: Final = chunks[0]
         first_hidden_params: dict[str, object] = {}
-        if isinstance(first_chunk, dict):
-            candidate = first_chunk.get("_hidden_params", {})
-            if isinstance(candidate, dict):
-                first_hidden_params = candidate
-        else:
-            candidate = getattr(first_chunk, "_hidden_params", {})
-            if isinstance(candidate, dict):
-                first_hidden_params = candidate
+        candidate = _hidden_params_of(first_chunk)
+        if isinstance(candidate, dict):
+            first_hidden_params = candidate
 
         if first_hidden_params.get("created_at"):
 
             def _created_at(chunk: object) -> int | float:
-                if isinstance(chunk, dict):
-                    params = chunk.get("_hidden_params", {})
+                if type(chunk) is ModelResponseStream:
+                    private = chunk.__pydantic_private__
+                    params = private.get("_hidden_params") if private is not None else None
                 else:
-                    params = getattr(chunk, "_hidden_params", {})
+                    params = _hidden_params_of(chunk)
                 if isinstance(params, dict):
                     return cast(int | float, params.get("created_at", float("inf")))
                 return float("inf")
@@ -466,12 +620,20 @@ class ChunkProcessor:
         chunks: Sequence["_BaseChunk"],
         first_chunk_model: str,
     ) -> str | None:
-        models: Final = tuple(
-            model
-            for chunk in chunks
-            if isinstance((hidden_params := chunk.get("_hidden_params")), Mapping)
-            if isinstance((model := hidden_params.get("provider_response_model")), str) and model
-        )
+        models: list[str] = []
+        for chunk in chunks:
+            if type(chunk) is ModelResponseStream:
+                private = chunk.__pydantic_private__
+                hidden_params = private.get("_hidden_params") if private is not None else None
+                if type(hidden_params) is not dict:
+                    continue
+            else:
+                hidden_params = _field_of(chunk, "_hidden_params")
+                if not isinstance(hidden_params, Mapping):
+                    continue
+            model = hidden_params.get("provider_response_model")
+            if isinstance(model, str) and model:
+                models.append(model)
         return next(
             (model for model in models if model != first_chunk_model),
             models[0] if models else None,
@@ -479,17 +641,14 @@ class ChunkProcessor:
 
     @staticmethod
     def _get_upstream_provider(chunks: Sequence[object]) -> str | None:
-        def _provider_from_chunk(chunk: object) -> str | None:
-            hidden_params: Final = get_hidden_params(chunk)
+        for chunk in chunks:
+            hidden_params = _hidden_params_of(chunk)
             if hidden_params is None:
-                return None
-            provider: Final[object] = hidden_params.get("upstream_provider")
-            return provider if isinstance(provider, str) and provider else None
-
-        return next(
-            (provider for chunk in chunks if (provider := _provider_from_chunk(chunk)) is not None),
-            None,
-        )
+                continue
+            provider = hidden_params.get("upstream_provider")
+            if isinstance(provider, str) and provider:
+                return provider
+        return None
 
     @staticmethod
     def apply_provider_assembled_streaming_metadata(
@@ -544,16 +703,43 @@ class ChunkProcessor:
         [{"id": ""}, {"id": "1"}, {"id": "1"}]
         """
         for chunk in chunks:
-            if chunk_id := chunk.get("id"):
-                return chunk_id
+            if chunk_id := _field_of(chunk, "id"):
+                return chunk_id  # pyright: ignore[reportReturnType]  # chunk ids are strings at runtime
         return ""
 
     @staticmethod
     def _get_role_from_chunks(chunks: Sequence["_BaseChunk"]) -> str:
-        return ChunkProcessor._role_of_choice(next((c["choices"][0] for c in chunks if c.get("choices")), None))
+        for chunk in chunks:
+            if type(chunk) is ModelResponseStream:
+                choices = chunk.__dict__.get("choices")
+            else:
+                choices = _field_of(chunk, "choices")
+            if choices:
+                return ChunkProcessor._role_of_choice(choices[0])  # pyright: ignore[reportIndexIssue]  # checked truthy
+        return ChunkProcessor._role_of_choice(None)
 
     @staticmethod
     def _role_of_choice(choice: object) -> str:
+        if type(choice) is StreamingChoices:
+            extra = choice.__pydantic_extra__
+            delta = extra.get("delta") if extra is not None else None
+            if type(delta) is Delta:
+                delta_extra = delta.__pydantic_extra__
+                role = delta_extra.get("role") if delta_extra is not None else delta.__dict__.get("role")
+                if isinstance(role, str) and role:
+                    return role
+            elif isinstance(delta, Delta):
+                role = _field_of(delta, "role")
+                if isinstance(role, str) and role:
+                    return role
+            return "assistant"
+        if isinstance(choice, dict):
+            delta = cast(Mapping[str, object], choice).get("delta")
+            if isinstance(delta, Mapping):
+                role = cast(Mapping[str, object], delta).get("role")
+                if isinstance(role, str) and role:
+                    return role
+            return "assistant"
         match choice:
             case StreamingChoices(delta=Delta(role=str() as role)) | {"delta": {"role": str() as role}} if role:
                 return role
@@ -563,15 +749,33 @@ class ChunkProcessor:
     @staticmethod
     def _finish_reason_of_chunks(chunks: Sequence["_BaseChunk"], unreported: str = "stop") -> object:
         finish_reason = unreported
-        for chunk in chunks:
-            if "choices" in chunk and len(chunk["choices"]) > 0:
-                chunk_finish_reason = None
-                if hasattr(chunk["choices"][0], "finish_reason"):
-                    chunk_finish_reason = chunk["choices"][0].finish_reason
-                elif "finish_reason" in chunk["choices"][0]:
-                    chunk_finish_reason = _CHOICE_FIELD_VALUE.validate_python(chunk["choices"][0]["finish_reason"])
-                if chunk_finish_reason is not None:
-                    finish_reason = chunk_finish_reason
+        for chunk in reversed(chunks):
+            if type(chunk) is ModelResponseStream:
+                choices = chunk.__dict__.get("choices", _MISSING)
+            else:
+                choices = _field_or_missing(chunk, "choices")
+            if choices is _MISSING or len(cast(Sequence[object], choices)) == 0:
+                continue
+            choice = cast(Sequence[object], choices)[0]
+            chunk_finish_reason: object = None
+            if type(choice) is StreamingChoices:
+                extra = choice.__pydantic_extra__
+                chunk_finish_reason = extra.get("finish_reason") if extra is not None else None
+            elif type(choice) is Choices:
+                chunk_finish_reason = choice.__dict__.get("finish_reason")
+            elif isinstance(choice, dict):
+                if "finish_reason" in choice:
+                    chunk_finish_reason = _CHOICE_FIELD_VALUE.validate_python(
+                        cast(Mapping[str, object], choice)["finish_reason"]
+                    )
+            elif hasattr(choice, "finish_reason"):
+                chunk_finish_reason = choice.finish_reason
+            elif "finish_reason" in choice:  # pyright: ignore[reportOperatorIssue]  # legacy mapping-like choice
+                chunk_finish_reason = _CHOICE_FIELD_VALUE.validate_python(
+                    choice["finish_reason"]  # pyright: ignore[reportIndexIssue]  # legacy mapping-like choice
+                )
+            if chunk_finish_reason is not None:
+                return chunk_finish_reason
         return finish_reason
 
     @staticmethod
@@ -599,18 +803,23 @@ class ChunkProcessor:
         """
         # Look for a model in chunks that differs from the first chunk's model
         for chunk in chunks:
-            chunk_model = chunk.get("model")
+            chunk_model = _field_of(chunk, "model")
             if chunk_model and chunk_model != first_chunk_model:
-                return chunk_model
+                return chunk_model  # pyright: ignore[reportReturnType]  # chunk models are strings at runtime
         # Fall back to first chunk's model if no different model found
         return first_chunk_model
 
     @staticmethod
     def _get_service_tier_from_chunks(chunks: Sequence["_BaseChunk"]) -> str | None:
-        return next(
-            (tier for chunk in reversed(chunks) if isinstance(tier := chunk.get("service_tier"), str) and tier),
-            None,
-        )
+        for chunk in reversed(chunks):
+            if type(chunk) is ModelResponseStream:
+                extra = chunk.__pydantic_extra__
+                tier = extra.get("service_tier") if extra is not None else None
+            else:
+                tier = _field_of(chunk, "service_tier")
+            if isinstance(tier, str) and tier:
+                return tier
+        return None
 
     def build_base_response(
         self,
@@ -622,64 +831,72 @@ class ChunkProcessor:
         object: Final = chunk["object"]
         created: Final = chunk["created"]
         first_chunk_model: Final = chunk["model"]
-        # Get the actual model - for Azure Model Router, this finds the real model from later chunks
-        model: Final = ChunkProcessor._get_model_from_chunks(chunks, first_chunk_model)
-        system_fingerprint: Final = chunk.get("system_fingerprint", None)
-        service_tier: Final = ChunkProcessor._get_service_tier_from_chunks(chunks)
-
-        role: Final = ChunkProcessor._get_role_from_chunks(chunks)
-        finish_reason: Final = ChunkProcessor._finish_reason_of_chunks(chunks)
-        single_choice_fields: Final = _last_provider_specific_fields(_first_choices(chunks))
+        metadata: Final = _exact_stream_metadata(chunks)
+        if metadata is not None:
+            (
+                role,
+                finish_reason,
+                first_choices,
+                model,
+                service_tier,
+                prompt_fields,
+                metrics_map,
+                provider_response_model,
+                upstream_provider,
+            ) = metadata
+        else:
+            # Get the actual model - for Azure Model Router, this finds the real model from later chunks
+            model = ChunkProcessor._get_model_from_chunks(chunks, first_chunk_model)
+            service_tier = ChunkProcessor._get_service_tier_from_chunks(chunks)
+            role = ChunkProcessor._get_role_from_chunks(chunks)
+            finish_reason = ChunkProcessor._finish_reason_of_chunks(chunks)
+            first_choices = _first_choices(chunks)
+            prompt_fields = streamed_prompt_fields(chunks)
+            metrics_map = streamed_metrics(chunks)
+            provider_response_model = self._get_provider_response_model(chunks, first_chunk_model)
+            upstream_provider = self._get_upstream_provider(chunks)
+        system_fingerprint: Final = _field_of(chunk, "system_fingerprint")
+        single_choice_fields: Final = _last_provider_specific_fields(first_choices)
 
         # Initialize the response dictionary
-        response = ModelResponse(
-            **{
-                "id": id,
-                "object": object,
-                "created": created,
-                "model": model,
-                "system_fingerprint": system_fingerprint,
-                **(
-                    {"provider_specific_fields": chunks[0].get("provider_specific_fields")}
-                    if system_fingerprint == "fp_ollama"
-                    else {}
-                ),
-                **(
-                    MappingProxyType({"service_tier": service_tier})
-                    if service_tier is not None
-                    else MappingProxyType({})
-                ),
-                **streamed_prompt_fields(chunks),
-                **streamed_metrics(chunks),
-                "choices": (
-                    [ChunkProcessor.build_base_choice(index, choice_chunks) for index, choice_chunks in choice_streams]
-                    if len(choice_streams) > 1
-                    else [
-                        {
-                            "index": 0,
-                            "message": {"role": role, "content": ""},
-                            "finish_reason": finish_reason,
-                            "provider_specific_fields": (
-                                dict(single_choice_fields) if single_choice_fields is not None else None
-                            ),
-                            **_streamed_vllm_choice_fields(_first_choices(chunks)),
-                        }
-                    ]
-                ),
-                "usage": {
-                    "prompt_tokens": 0,  # Modify as needed
-                    "completion_tokens": 0,  # Modify as needed
-                    "total_tokens": 0,  # Modify as needed
-                },
-            }
+        response_kwargs: dict[str, object] = {
+            "id": id,
+            "object": object,
+            "created": created,
+            "model": model,
+            "system_fingerprint": system_fingerprint,
+        }
+        if system_fingerprint == "fp_ollama":
+            response_kwargs["provider_specific_fields"] = _field_of(chunks[0], "provider_specific_fields")
+        if service_tier is not None:
+            response_kwargs["service_tier"] = service_tier
+        if prompt_fields:
+            response_kwargs.update(prompt_fields)
+        if metrics_map:
+            response_kwargs.update(metrics_map)
+        response_kwargs["choices"] = (
+            [ChunkProcessor.build_base_choice(index, choice_chunks) for index, choice_chunks in choice_streams]
+            if len(choice_streams) > 1
+            else [
+                {
+                    "index": 0,
+                    "message": {"role": role, "content": ""},
+                    "finish_reason": finish_reason,
+                    "provider_specific_fields": (
+                        dict(single_choice_fields) if single_choice_fields is not None else None
+                    ),
+                    **_streamed_vllm_choice_fields(first_choices),
+                }
+            ]
         )
+        response_kwargs["usage"] = {
+            "prompt_tokens": 0,  # Modify as needed
+            "completion_tokens": 0,  # Modify as needed
+            "total_tokens": 0,  # Modify as needed
+        }
+        response = ModelResponse(**response_kwargs)
 
         response = self.update_model_response_with_hidden_params(model_response=response, chunk=chunk)
-        provider_response_model: Final = self._get_provider_response_model(
-            chunks,
-            first_chunk_model,
-        )
-        upstream_provider: Final = self._get_upstream_provider(chunks)
         provider_hidden_params: Final[Mapping[str, str]] = MappingProxyType(
             {
                 key: value
@@ -1090,7 +1307,23 @@ class ChunkProcessor:
     def extract_usage_chunk(
         chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream | TextCompletionResponse",
     ) -> Usage | None:
-        usage_chunk: Final = _reported_usage_from_chunk(chunk)
+        if type(chunk) is ModelResponseStream:
+            extra = chunk.__pydantic_extra__
+            usage_chunk: object = extra.get("usage") if extra is not None else None
+            if usage_chunk is None or isinstance(usage_chunk, UnreportedUsage):
+                private = chunk.__pydantic_private__
+                hidden = private.get("_hidden_params") if private is not None else None
+                if type(hidden) is dict:
+                    usage_chunk = hidden.get("usage")
+                else:
+                    hidden_map = _hidden_params_of(chunk)
+                    usage_chunk = hidden_map.get("usage") if hidden_map is not None else None
+                if isinstance(usage_chunk, UnreportedUsage):
+                    return None
+            if usage_chunk is None or isinstance(usage_chunk, Usage):
+                return usage_chunk
+        else:
+            usage_chunk = _reported_usage_from_chunk(chunk)
 
         if isinstance(usage_chunk, dict):
             return Usage(**_usage_fields(usage_chunk))
@@ -1139,7 +1372,27 @@ class ChunkProcessor:
         cache_creation_token_details: CacheCreationTokenDetails | None = None
         cost: float | None = None
 
-        usage_chunks: Final = tuple(self.extract_usage_chunk(chunk) for chunk in chunks)
+        usage_list: list[Usage] = []
+        append_usage: Final = usage_list.append
+        for chunk in chunks:
+            if type(chunk) is ModelResponseStream:
+                extra = chunk.__pydantic_extra__
+                if extra is None or extra.get("usage") is None:
+                    private = chunk.__pydantic_private__
+                    hidden = private.get("_hidden_params") if private is not None else None
+                    if hidden is None:
+                        continue
+                    if type(hidden) is dict:
+                        if hidden.get("usage") is None:
+                            continue
+                    else:
+                        hidden_map = _hidden_params_of(chunk)
+                        if hidden_map is None or hidden_map.get("usage") is None:
+                            continue
+            parsed = self.extract_usage_chunk(chunk)
+            if parsed is not None:
+                append_usage(parsed)
+        usage_chunks: Final = tuple(usage_list)
         for usage_chunk in usage_chunks:
             if usage_chunk is not None:
                 usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk)
@@ -1240,15 +1493,25 @@ class ChunkProcessor:
         declared ``Usage`` field, e.g. Anthropic's ``speed`` (fast mode multiplies
         non-cache token cost) and ``inference_geo``.
         """
-        values: Final = [
-            value
-            for usage_chunk in usage_chunks
-            if usage_chunk is not None and isinstance(value := getattr(usage_chunk, field, None), str)
-        ]
-        return values[-1] if values else None
+        for usage_chunk in reversed(usage_chunks):
+            if usage_chunk is None:
+                continue
+            value = _field_of(usage_chunk, field) if isinstance(usage_chunk, BaseModel) else getattr(usage_chunk, field, None)
+            if isinstance(value, str):
+                return value
+        return None
 
     @staticmethod
     def _finish_reason_of_choice(choice: object) -> str | None:
+        choice_type: Final = type(choice)
+        if choice_type is StreamingChoices:
+            extra = choice.__pydantic_extra__  # pyright: ignore[reportAttributeAccessIssue]  # narrowed by type
+            return cast(str | None, extra.get("finish_reason") if extra is not None else None)
+        if choice_type is Choices:
+            return cast(str | None, choice.__dict__.get("finish_reason"))  # pyright: ignore[reportAttributeAccessIssue]
+        if isinstance(choice, dict):
+            reason = cast(Mapping[str, object], choice).get("finish_reason")
+            return reason if isinstance(reason, str) else None
         match choice:
             case StreamingChoices(finish_reason=reason) | Choices(finish_reason=reason):
                 return reason
@@ -1259,9 +1522,14 @@ class ChunkProcessor:
 
     @staticmethod
     def _chunk_choices(chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream") -> Sequence[object]:
+        if type(chunk) is ModelResponseStream:
+            return cast(Sequence[object], chunk.__dict__.get("choices", ()))
         if isinstance(chunk, dict):
-            return chunk.get("choices", ())
-        return getattr(chunk, "choices", ())
+            return cast(list[object], cast(Mapping[str, object], chunk).get("choices", ()))
+        choices = _field_or_missing(chunk, "choices")
+        if choices is _MISSING:
+            return ()
+        return cast(Sequence[object], choices)
 
     @staticmethod
     def choice_indices_with_observed_finish_reason(chunks: Iterable[object]) -> frozenset[int]:
@@ -1277,11 +1545,11 @@ class ChunkProcessor:
 
     @staticmethod
     def _saw_finish_reason(chunks: Sequence["_UsageBearingChunk | ModelResponse"]) -> bool:
-        return any(
-            ChunkProcessor._finish_reason_of_choice(choice) is not None
-            for chunk in chunks
-            for choice in ChunkProcessor._chunk_choices(chunk)
-        )
+        for chunk in reversed(chunks):
+            for choice in ChunkProcessor._chunk_choices(chunk):
+                if ChunkProcessor._finish_reason_of_choice(choice) is not None:
+                    return True
+        return False
 
     @staticmethod
     def _reset_anthropic_cursor_completion_tokens(
@@ -1305,6 +1573,8 @@ class ChunkProcessor:
         that reuses it) so the heuristic does not silently affect other
         providers that legitimately report usage from a single event.
         """
+        if completion_tokens is None:
+            return None
         saw_non_cursor_completion: Final = completion_usage_updates >= 2 or ChunkProcessor._saw_finish_reason(chunks)
         if saw_non_cursor_completion:
             return completion_tokens
@@ -1315,10 +1585,10 @@ class ChunkProcessor:
 
     @staticmethod
     def _streamed_anthropic_message_start(chunk: "_UsageBearingChunk | ModelResponse") -> bool:
-        hidden_params: Final = object_mapping(
-            chunk.get("_hidden_params") if isinstance(chunk, dict) else getattr(chunk, "_hidden_params", None)
-        )
-        return hidden_params is not None and (
+        hidden_params: Final = _hidden_params_of(chunk)
+        if hidden_params is None or not all(isinstance(key, str) for key in hidden_params):
+            return False
+        return (
             hidden_params.get("custom_llm_provider") == "anthropic"
             or hidden_params.get("anthropic_message_start") is True
         )
@@ -1463,8 +1733,15 @@ _ITERATIONS: Final[TypeAdapter[tuple[object, ...] | None]] = TypeAdapter(tuple[o
 
 
 def _iterations_of(usage_chunk: object) -> tuple[object, ...] | None:
+    value: Final = _field_of(usage_chunk, "iterations") if isinstance(usage_chunk, BaseModel) else getattr(usage_chunk, "iterations", None)
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        return value
+    if isinstance(value, list):
+        return tuple(value)
     try:
-        return _ITERATIONS.validate_python(getattr(usage_chunk, "iterations", None))
+        return _ITERATIONS.validate_python(value)
     except ValidationError:
         return None
 
@@ -1657,11 +1934,11 @@ def _set_stream_builder_response_cost(
 
 
 def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]) -> None:
-    chunk_hidden_params: Final = (get_hidden_params(chunk) for chunk in reversed(chunks))
-    stamped: Final = (hidden for hidden in chunk_hidden_params if hidden is not None and UPSTREAM_USAGE_COST in hidden)
-    for hidden in stamped:
-        set_hidden_param(response, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
-        return
+    for chunk in reversed(chunks):
+        hidden = _hidden_params_of(chunk)
+        if hidden is not None and UPSTREAM_USAGE_COST in hidden:
+            set_hidden_param(response, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
+            return
 
 
 def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
@@ -1682,66 +1959,250 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
 
 
-def _field_of(value: object, name: str) -> object:
-    if isinstance(value, dict):
-        return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
-    return getattr(value, name, None)
-
-
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
-    return next((value for chunk in chunks if (value := _field_of(chunk, field)) is not None), None)
+    for chunk in chunks:
+        value = _field_of(chunk, field)
+        if value is not None:
+            return value
+    return None
 
 
 def streamed_prompt_fields(chunks: Sequence[object]) -> Mapping[str, object]:
-    return MappingProxyType(
-        {
-            field: value
-            for field in VLLM_STREAM_PROMPT_FIELDS
-            if (value := _first_streamed_value(chunks, field)) is not None
-        }
-    )
+    found: dict[str, object] = {}
+    remaining: int = len(VLLM_STREAM_PROMPT_FIELDS)
+    for chunk in chunks:
+        if type(chunk) is ModelResponseStream:
+            extra = chunk.__pydantic_extra__
+            if not extra:
+                continue
+            for field in VLLM_STREAM_PROMPT_FIELDS:
+                if field in found:
+                    continue
+                value = extra.get(field)
+                if value is not None:
+                    found[field] = value
+                    remaining -= 1
+        else:
+            for field in VLLM_STREAM_PROMPT_FIELDS:
+                if field in found:
+                    continue
+                value = _field_of(chunk, field)
+                if value is not None:
+                    found[field] = value
+                    remaining -= 1
+        if remaining == 0:
+            break
+    if not found:
+        return _EMPTY_MAP
+    return MappingProxyType({field: found[field] for field in VLLM_STREAM_PROMPT_FIELDS if field in found})
 
 
 def streamed_metrics(chunks: Sequence[object]) -> Mapping[str, object]:
-    metrics: Final = next(
-        (value for chunk in reversed(chunks) if (value := _field_of(chunk, STREAM_USAGE_METRICS_FIELD)) is not None),
-        None,
-    )
+    metrics: object = None
+    for chunk in reversed(chunks):
+        if type(chunk) is ModelResponseStream:
+            extra = chunk.__pydantic_extra__
+            value = extra.get(STREAM_USAGE_METRICS_FIELD) if extra is not None else None
+        else:
+            value = _field_of(chunk, STREAM_USAGE_METRICS_FIELD)
+        if value is not None:
+            metrics = value
+            break
     return MappingProxyType({} if metrics is None else {STREAM_USAGE_METRICS_FIELD: metrics})
 
 
 def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:
-    return tuple(next(iter(object_items(_field_of(chunk, "choices"))), None) for chunk in chunks)
+    choices: list[object] = []
+    append: Final = choices.append
+    for chunk in chunks:
+        if type(chunk) is ModelResponseStream:
+            chunk_choices = chunk.__dict__.get("choices")
+        else:
+            chunk_choices = _field_of(chunk, "choices")
+        if isinstance(chunk_choices, (list, tuple)):
+            append(chunk_choices[0] if chunk_choices else None)
+        elif chunk_choices is None:
+            append(None)
+        else:
+            append(next(iter(object_items(chunk_choices)), None))
+    return tuple(choices)
+
+
+_EXACT_STREAM_TRACKED_EXTRA_KEYS: Final = frozenset(
+    ("service_tier", *VLLM_STREAM_PROMPT_FIELDS, STREAM_USAGE_METRICS_FIELD)
+)
+
+
+def _exact_stream_metadata(chunks: Sequence[object]) -> tuple[object, ...] | None:
+    """One pass over exact ``ModelResponseStream`` chunks gathering the response metadata.
+
+    Returns ``(role, finish_reason, first_choices, model, service_tier, prompt_fields,
+    metrics_map, provider_response_model, upstream_provider)`` or None when any chunk
+    needs the generic per-field helpers.
+    """
+    first = chunks[0]
+    if type(first) is not ModelResponseStream:
+        return None
+    first_state = first.__dict__  # pyright: ignore[reportAttributeAccessIssue]
+    first_model = first_state.get("model", _MISSING)
+    if first_model is _MISSING:
+        return None
+    model: object = first_model
+    model_diff_found = False
+    service_tier: str | None = None
+    role = "assistant"
+    role_found = False
+    finish_reason: object = None
+    finish_found = False
+    first_choices: list[object] = []
+    prompt_found: dict[str, object] = {}
+    metrics: object = None
+    first_provider_model: str | None = None
+    different_provider_model: str | None = None
+    upstream_provider: str | None = None
+    prompt_fields_to_scan: Final = VLLM_STREAM_PROMPT_FIELDS
+    metrics_field: Final = STREAM_USAGE_METRICS_FIELD
+    tracked_extra_fields: Final = _EXACT_STREAM_TRACKED_EXTRA_KEYS
+    for chunk in chunks:
+        if type(chunk) is not ModelResponseStream:
+            return None
+        state = chunk.__dict__  # pyright: ignore[reportAttributeAccessIssue]
+        private = chunk.__pydantic_private__  # pyright: ignore[reportAttributeAccessIssue]
+        hidden = private.get("_hidden_params") if private is not None else None
+        if hidden is not None and type(hidden) is not dict:
+            return None
+        if not model_diff_found:
+            chunk_model = state.get("model")
+            if chunk_model and chunk_model != first_model:
+                model = chunk_model
+                model_diff_found = True
+        extra = chunk.__pydantic_extra__  # pyright: ignore[reportAttributeAccessIssue]
+        if extra and not extra.keys().isdisjoint(tracked_extra_fields):
+            tier = extra.get("service_tier")
+            if isinstance(tier, str) and tier:
+                service_tier = tier
+            for field in prompt_fields_to_scan:
+                if field not in prompt_found:
+                    value = extra.get(field)
+                    if value is not None:
+                        prompt_found[field] = value
+            metric_value = extra.get(metrics_field)
+            if metric_value is not None:
+                metrics = metric_value
+        choices = state.get("choices")
+        if choices:
+            choice = choices[0]
+            if type(choice) is not StreamingChoices:
+                return None
+            choice_extra = choice.__pydantic_extra__
+            if not role_found:
+                delta = choice_extra.get("delta") if choice_extra is not None else None
+                if type(delta) is not Delta:
+                    return None
+                delta_extra = delta.__pydantic_extra__
+                delta_role = delta_extra.get("role") if delta_extra is not None else delta.__dict__.get("role")
+                if isinstance(delta_role, str) and delta_role:
+                    role = delta_role
+                role_found = True
+            reason = choice_extra.get("finish_reason") if choice_extra is not None else None
+            if reason is not None:
+                finish_reason = reason
+                finish_found = True
+            first_choices.append(choice)
+        else:
+            first_choices.append(None)
+        if hidden is not None:
+            provider_model = hidden.get("provider_response_model")
+            if isinstance(provider_model, str) and provider_model:
+                if first_provider_model is None:
+                    first_provider_model = provider_model
+                if different_provider_model is None and provider_model != first_model:
+                    different_provider_model = provider_model
+            if upstream_provider is None:
+                upstream = hidden.get("upstream_provider")
+                if isinstance(upstream, str) and upstream:
+                    upstream_provider = upstream
+    provider_response_model = (
+        different_provider_model if different_provider_model is not None else first_provider_model
+    )
+    if not finish_found:
+        finish_reason = "stop"
+    prompt_fields: Mapping[str, object] = (
+        MappingProxyType({field: prompt_found[field] for field in VLLM_STREAM_PROMPT_FIELDS if field in prompt_found})
+        if prompt_found
+        else _EMPTY_MAP
+    )
+    metrics_map: Mapping[str, object] = MappingProxyType(
+        {} if metrics is None else {STREAM_USAGE_METRICS_FIELD: metrics}
+    )
+    return (
+        role,
+        finish_reason,
+        tuple(first_choices),
+        model,
+        service_tier,
+        prompt_fields,
+        metrics_map,
+        provider_response_model,
+        upstream_provider,
+    )
 
 
 def _choice_extras(choice: object) -> Mapping[str, object]:
     if isinstance(choice, BaseModel):
-        return choice.model_extra or {}
-    return object_mapping(choice) or {}
+        extra = choice.__pydantic_extra__
+        return extra if extra else _EMPTY_MAP
+    return object_mapping(choice) or _EMPTY_MAP
 
 
 def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, object]:
-    extras: Final = tuple(map(_choice_extras, choices))
-    token_id_runs: Final = tuple(object_items(fields.get("token_ids")) for fields in extras)
-    stop_reasons: Final = tuple(reason for fields in extras if (reason := fields.get("stop_reason")) is not None)
-    has_token_ids: Final = any(fields.get("token_ids") is not None for fields in extras)
-    streamed_values: Final[Mapping[str, object]] = MappingProxyType(
-        {
-            "token_ids": list(chain.from_iterable(token_id_runs)) if has_token_ids else None,
-            "stop_reason": stop_reasons[-1] if stop_reasons else None,
-        }
+    token_id_runs: list[tuple[object, ...]] = []
+    has_token_ids = False
+    present_token_ids = False
+    present_stop_reason = False
+    stop_reason: object = None
+    for choice in choices:
+        fields = _choice_extras(choice)
+        if not fields:
+            continue
+        if "token_ids" in fields:
+            present_token_ids = True
+            run = fields["token_ids"]
+            if run is not None:
+                has_token_ids = True
+                token_id_runs.append(object_items(run))
+        if "stop_reason" in fields:
+            present_stop_reason = True
+            reason = fields.get("stop_reason")
+            if reason is not None:
+                stop_reason = reason
+    if not (present_token_ids or present_stop_reason):
+        return _EMPTY_MAP
+    streamed_values: dict[str, object] = {
+        "token_ids": list(chain.from_iterable(token_id_runs)) if has_token_ids else None,
+        "stop_reason": stop_reason,
+    }
+    present_fields: Final = frozenset(
+        field
+        for field, is_present in (("stop_reason", present_stop_reason), ("token_ids", present_token_ids))
+        if is_present
     )
-    present_fields: Final = frozenset(chain.from_iterable(fields.keys() for fields in extras))
     return MappingProxyType({field: streamed_values[field] for field in VLLM_CHOICE_FIELDS if field in present_fields})
 
 
 def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, object] | None:
-    carried: Final = tuple(
-        fields
-        for choice in choices
-        if (fields := object_mapping(_choice_extras(choice).get("provider_specific_fields")))
-    )
-    return carried[-1] if carried else None
+    last: Mapping[str, object] | None = None
+    for choice in choices:
+        raw = _choice_extras(choice).get("provider_specific_fields")
+        if raw is None:
+            continue
+        if isinstance(raw, dict) and all(isinstance(key, str) for key in raw):
+            fields: Mapping[str, object] | None = raw if raw else None
+        else:
+            fields = object_mapping(raw)
+        if fields:
+            last = fields
+    return last
 
 
 def _delta_reasoning_items(delta: object) -> Sequence[object]:
@@ -1779,24 +2240,106 @@ _NON_TEXT_DELTA_FIELDS: Final = (
 )
 
 
-def _stream_choice_delta(choice: object) -> Mapping[str, object]:
-    delta: Final = choice.get("delta", {}) if isinstance(choice, dict) else getattr(choice, "delta", {})
+def _stream_choice_delta(choice: object) -> object:
+    if isinstance(choice, dict):
+        return cast(Mapping[str, object], choice).get("delta", {})
+    return _field_of(choice, "delta")
+
+
+_NON_TEXT_DELTA_FIELD_SET: Final = frozenset(_NON_TEXT_DELTA_FIELDS)
+_DELTA_ATTR_FALLBACK: dict[type, bool] = {}
+
+
+def _delta_needs_attr_fallback(cls: type) -> bool:
+    cached: Final = _DELTA_ATTR_FALLBACK.get(cls)
+    if cached is not None:
+        return cached
+    getter: Final = getattr(cls, "__getattr__", None)
+    needs: Final = getter is not None and getter is not BaseModel.__getattr__ and getter is not _model_getattr
+    if not needs:
+        needs = any(
+            name in base.__dict__ for base in cls.__mro__ for name in _NON_TEXT_DELTA_FIELDS
+        )
+    _DELTA_ATTR_FALLBACK[cls] = needs
+    return needs
+
+
+def _delta_carries_more_than_text(delta: object) -> bool:
     if isinstance(delta, Mapping):
-        return delta
+        for field in _NON_TEXT_DELTA_FIELDS:
+            if cast(Mapping[str, object], delta).get(field) is not None:
+                return True
+        return False
     if isinstance(delta, BaseModel):
-        return delta.model_dump()
-    return {}
+        for key, value in delta.__dict__.items():
+            if value is not None and key in _NON_TEXT_DELTA_FIELD_SET:
+                return True
+        extra = delta.__pydantic_extra__
+        if extra:
+            for key, value in extra.items():
+                if value is not None and key in _NON_TEXT_DELTA_FIELD_SET:
+                    return True
+        if _delta_needs_attr_fallback(type(delta)):
+            # Exotic model: fall back to attribute probes for the non-text fields.
+            for field in _NON_TEXT_DELTA_FIELDS:
+                if getattr(delta, field, None) is not None:
+                    return True
+        return False
+    for field in _NON_TEXT_DELTA_FIELDS:
+        if getattr(delta, field, None) is not None:
+            return True
+    return False
 
 
-def _delta_carries_more_than_text(delta: Mapping[str, object]) -> bool:
-    return any(delta.get(field) is not None for field in _NON_TEXT_DELTA_FIELDS)
+def _delta_content(delta: object) -> object:
+    if isinstance(delta, Mapping):
+        return cast(Mapping[str, object], delta).get("content")
+    return _field_of(delta, "content")
 
 
 def _simple_text_part(choices: Sequence[object]) -> str | None:
-    deltas: Final = tuple(_stream_choice_delta(choice) for choice in choices)
-    if any(_delta_carries_more_than_text(delta) for delta in deltas):
-        return None
-    content: Final = deltas[0].get("content")
+    deltas: list[object] = []
+    for choice in choices:
+        if type(choice) is StreamingChoices:
+            extra = choice.__pydantic_extra__
+            delta = extra.get("delta") if extra is not None else None
+        elif isinstance(choice, dict):
+            delta = cast(Mapping[str, object], choice).get("delta", {})
+        else:
+            delta = _field_of(choice, "delta")
+        if delta is None:
+            delta = {}
+        deltas.append(delta)
+    for delta in deltas:
+        if type(delta) is Delta:
+            delta_extra = delta.__pydantic_extra__
+            if delta_extra:
+                for key, value in delta_extra.items():
+                    if value is not None and key in _NON_TEXT_DELTA_FIELD_SET:
+                        return None
+            state = delta.__dict__
+            if state:
+                for key, value in state.items():
+                    if value is not None and key in _NON_TEXT_DELTA_FIELD_SET:
+                        return None
+        elif isinstance(delta, Mapping):
+            for field in _NON_TEXT_DELTA_FIELDS:
+                if cast(Mapping[str, object], delta).get(field) is not None:
+                    return None
+        elif isinstance(delta, BaseModel):
+            if _delta_carries_more_than_text(delta):
+                return None
+        elif not isinstance(delta, (str, int, float, bool)):
+            # Anything else was normalized to {} by _stream_choice_delta.
+            continue
+    first = deltas[0]
+    if type(first) is Delta:
+        first_extra = first.__pydantic_extra__
+        content: object = first_extra.get("content") if first_extra is not None else first.__dict__.get("content")
+    elif isinstance(first, Mapping):
+        content = cast(Mapping[str, object], first).get("content")
+    else:
+        content = _field_of(first, "content")
     return content if isinstance(content, str) else ""
 
 
@@ -1806,10 +2349,27 @@ _NO_TRACE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 def _carry_bedrock_guardrail_trace(chunks: Sequence[object], response: ModelResponse) -> None:
     """Bedrock reports a guardrail trace once per stream, on the final metadata chunk, so the built response carries it
     under the same field as the non-streaming response (``trace`` on Converse, ``amazon-bedrock-trace`` on Invoke)."""
-    traced: Final = map(_bedrock_trace_fields, reversed(chunks))
-    carried: Final = next((fields for fields in traced if fields), _NO_TRACE_FIELDS)
-    for field, trace in carried.items():
-        setattr(response, field, trace)
+    for chunk in reversed(chunks):
+        if type(chunk) is ModelResponseStream:
+            extra = chunk.__pydantic_extra__
+            raw = extra.get("provider_specific_fields") if extra is not None else None
+            if raw is None:
+                raw = chunk.__dict__.get("provider_specific_fields")
+        else:
+            raw = _field_of(chunk, "provider_specific_fields")
+        if raw is None:
+            continue
+        if isinstance(raw, dict) and all(isinstance(key, str) for key in raw):
+            fields: Mapping[str, object] = raw
+        elif isinstance(raw, Mapping) and all(isinstance(key, str) for key in raw):
+            fields = raw
+        else:
+            fields = object_mapping(raw) or _NO_TRACE_FIELDS
+        carried = {field: fields[field] for field in BEDROCK_TRACE_FIELDS if field in fields}
+        if carried:
+            for field, trace in carried.items():
+                setattr(response, field, trace)
+            return
 
 
 def _record_bedrock_guardrail_trace(
@@ -1821,16 +2381,24 @@ def _record_bedrock_guardrail_trace(
 
 
 def _bedrock_trace_fields(chunk: object) -> Mapping[str, object]:
+    if isinstance(chunk, Mapping) and chunk.get("provider_specific_fields") is None:
+        return {}
     as_mapping: Final = object_mapping(chunk)
     raw: Final = (
         as_mapping.get("provider_specific_fields") if as_mapping else getattr(chunk, "provider_specific_fields", None)
     )
+    if raw is None:
+        return {}
     fields: Final[Mapping[str, object]] = object_mapping(raw) or {}
     return {field: fields[field] for field in BEDROCK_TRACE_FIELDS if field in fields}
 
 
 def _stream_choice_index(choice: object) -> int:
-    index: Final = _field_of(choice, "index")
+    if type(choice) is StreamingChoices:
+        extra = choice.__pydantic_extra__
+        index = extra.get("index") if extra is not None else None
+    else:
+        index = _field_of(choice, "index")
     return index if isinstance(index, int) else 0
 
 
@@ -1842,12 +2410,31 @@ def _carries_tool_calls(chunks: Sequence[_BaseChunk]) -> bool:
 
 
 def _choice_streams(chunks: Sequence[_BaseChunk]) -> tuple[tuple[int, Sequence[_BaseChunk]], ...]:
-    indices: Final = sorted(
-        frozenset(map(_stream_choice_index, chain.from_iterable(chunk.get("choices") or () for chunk in chunks)))
-    )
-    if len(indices) <= 1:
+    first_index: int | None = None
+    index_set: set[int] | None = None
+    for chunk in chunks:
+        if type(chunk) is ModelResponseStream:
+            choices = chunk.__dict__.get("choices")
+        else:
+            choices = _field_of(chunk, "choices")
+        if not choices:
+            continue
+        for choice in cast(Sequence[object], choices):
+            if type(choice) is StreamingChoices:
+                extra = choice.__pydantic_extra__
+                index = extra.get("index") if extra is not None else None
+            else:
+                index = _field_of(choice, "index")
+            normalized_index: Final = index if isinstance(index, int) else 0
+            if first_index is None:
+                first_index = normalized_index
+            elif index_set is not None:
+                index_set.add(normalized_index)
+            elif normalized_index != first_index:
+                index_set = {first_index, normalized_index}
+    if index_set is None:
         return ((0, chunks),)
-    return tuple((index, _narrowed_to_choice(chunks, index)) for index in indices)
+    return tuple((index, _narrowed_to_choice(chunks, index)) for index in sorted(index_set))
 
 
 def _narrowed_to_choice(chunks: Sequence[_BaseChunk], index: int) -> tuple[_BaseChunk, ...]:
@@ -1858,9 +2445,57 @@ def _narrowed_to_choice(chunks: Sequence[_BaseChunk], index: int) -> tuple[_Base
 
 
 def _simple_text(chunks: Sequence[_BaseChunk]) -> str | None:
-    choices_per_chunk: Final = tuple(chunk["choices"] for chunk in chunks if chunk.get("choices"))
-    parts: Final = tuple(takewhile(lambda part: part is not None, map(_simple_text_part, choices_per_chunk)))
-    return "".join(filter(None, parts)) if len(parts) == len(choices_per_chunk) else None
+    parts: list[str] = []
+    append_part: Final = parts.append
+    non_text_fields: Final = _NON_TEXT_DELTA_FIELD_SET
+    field_of: Final = _field_of
+    for chunk in chunks:
+        if type(chunk) is ModelResponseStream:
+            choices = chunk.__dict__.get("choices")
+        else:
+            choices = field_of(chunk, "choices")
+        if not choices:
+            continue
+        if isinstance(choices, (list, tuple)) and len(choices) == 1 and type(choices[0]) is StreamingChoices:
+            choice = choices[0]
+            extra = choice.__pydantic_extra__
+            delta = extra.get("delta") if extra is not None else None
+            if type(delta) is Delta:
+                state = delta.__dict__
+                delta_extra = delta.__pydantic_extra__
+                if (
+                    len(state) == 1
+                    and state.get("provider_specific_fields") is None
+                    and delta_extra is not None
+                    and len(delta_extra) == 5
+                    and delta_extra.get("function_call") is None
+                    and delta_extra.get("tool_calls") is None
+                    and delta_extra.get("audio") is None
+                ):
+                    content = delta_extra.get("content")
+                    if isinstance(content, str) and content:
+                        append_part(content)
+                    continue
+                for key, value in state.items():
+                    if value is not None and key in non_text_fields:
+                        return None
+                content = None
+                if delta_extra:
+                    for key, value in delta_extra.items():
+                        if value is not None and key in non_text_fields:
+                            return None
+                    content = delta_extra.get("content")
+                else:
+                    content = state.get("content")
+                if isinstance(content, str) and content:
+                    append_part(content)
+                continue
+        part = _simple_text_part(cast(Sequence[object], choices))
+        if part is None:
+            return None
+        if part:
+            parts.append(part)
+    return "".join(parts)
 
 
 def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> Iterator[tuple[str, object]]:
@@ -2048,13 +2683,21 @@ def _assembled_stream_response(
         if len(chunks) == 0:
             return None
         ## Route to the text completion logic
-        first_chunk_with_choices: Final = next((c for c in chunks if c.get("choices")), None)
-        if first_chunk_with_choices is not None and (
-            isinstance(first_chunk_with_choices["choices"][0], TextChoices)
+        first_choice_with_choices: object = None
+        for chunk in chunks:
+            if type(chunk) is ModelResponseStream:
+                chunk_choices = chunk.__dict__.get("choices")
+            else:
+                chunk_choices = _field_of(chunk, "choices")
+            if chunk_choices:
+                first_choice_with_choices = cast(Sequence[object], chunk_choices)[0]
+                break
+        if first_choice_with_choices is not None and (
+            isinstance(first_choice_with_choices, TextChoices)
             or (
-                isinstance(first_chunk_with_choices["choices"][0], Mapping)
-                and "text" in first_chunk_with_choices["choices"][0]
-                and "delta" not in first_chunk_with_choices["choices"][0]
+                isinstance(first_choice_with_choices, Mapping)
+                and "text" in first_choice_with_choices
+                and "delta" not in first_choice_with_choices
             )
         ):
             return stream_chunk_builder_text_completion(chunks=chunks, messages=messages)
@@ -2072,7 +2715,9 @@ def _assembled_stream_response(
             for (choice, _), simple_text in zip(rebuilt_choices, simple_texts):
                 if simple_text:
                     choice.message.content = simple_text
-            completion_output = get_content_from_model_response(response)
+            # Every choice is plain text here (no tool/function calls), so the response content
+            # is exactly the concatenation of each choice's assembled text.
+            completion_output = "".join(simple_texts)
             usage = processor.calculate_usage(
                 chunks=chunks,
                 model=usage_model,
@@ -2083,16 +2728,23 @@ def _assembled_stream_response(
             )
             setattr(response, "usage", usage)
 
-            # Propagate provider_specific_fields from chunk hidden params when present.
+            # Propagate provider_specific_fields and upstream usage cost from the last
+            # chunk carrying each, in one reversed scan over the chunks' hidden params.
+            provider_fields_found = False
+            upstream_cost_found = False
             for chunk in reversed(chunks):
-                if isinstance(chunk, dict):
-                    hidden = chunk.get("_hidden_params")
-                else:
-                    hidden = getattr(chunk, HIDDEN_PARAMS_ATTR, None)
-                if isinstance(hidden, dict) and "provider_specific_fields" in hidden:
+                hidden = _hidden_params_of(chunk)
+                if hidden is None:
+                    continue
+                if not provider_fields_found and "provider_specific_fields" in hidden:
                     response.hidden_params.setdefault("provider_specific_fields", {}).update(
                         hidden["provider_specific_fields"]
                     )
+                    provider_fields_found = True
+                if not upstream_cost_found and UPSTREAM_USAGE_COST in hidden:
+                    set_hidden_param(response, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
+                    upstream_cost_found = True
+                if provider_fields_found and upstream_cost_found:
                     break
 
             _record_bedrock_guardrail_trace(
@@ -2100,7 +2752,6 @@ def _assembled_stream_response(
                 response,
                 logging_obj,
             )
-            _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
             stamp_streaming_usage_cost(usage, response, logging_obj)
             _set_stream_builder_response_cost(
                 response,
@@ -2133,11 +2784,8 @@ def _assembled_stream_response(
         # Propagate provider_specific_fields from the last chunk (contains provider
         # metadata like traffic_type set during streaming)
         for chunk in reversed(chunks):
-            if isinstance(chunk, dict):
-                hidden = chunk.get("_hidden_params")
-            else:
-                hidden = getattr(chunk, HIDDEN_PARAMS_ATTR, None)
-            if isinstance(hidden, dict) and "provider_specific_fields" in hidden:
+            hidden = _hidden_params_of(chunk)
+            if hidden is not None and "provider_specific_fields" in hidden:
                 response.hidden_params.setdefault("provider_specific_fields", {}).update(
                     hidden["provider_specific_fields"]
                 )

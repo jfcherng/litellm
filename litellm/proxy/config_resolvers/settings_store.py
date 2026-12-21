@@ -50,6 +50,12 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         self._unmanaged_db_keys: frozenset[str] = frozenset()
         self._runtime_values: Mapping[str, JsonValue] = _EMPTY_VALUES
         self._deleted_runtime_keys: frozenset[str] = frozenset()
+        self._resolved_cache: dict[str, Resolved] = {}
+        self._keys_cache: tuple[str, ...] | None = None
+
+    def _invalidate(self) -> None:
+        self._resolved_cache.clear()
+        self._keys_cache = None
 
     def load_yaml(self, mapping: Mapping[str, JsonValue]) -> None:
         self._yaml_values = MappingProxyType(
@@ -59,6 +65,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             {key: value for key, value in self._runtime_values.items() if is_resource_list(self._section, key)}
         )
         self._deleted_runtime_keys = frozenset()
+        self._invalidate()
 
     def config_value(self, key: str) -> JsonValue:
         return self._yaml_values.get(key)
@@ -90,6 +97,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         if row == self._section:
             self._unmanaged_db_keys = frozenset(key for key in db_row if key not in applied_row)
         self._clear_runtime_keys(changed)
+        self._invalidate()
 
     def unmanaged_db_keys(self) -> tuple[str, ...]:
         return tuple(sorted(self._unmanaged_db_keys))
@@ -103,6 +111,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
     def apply_runtime_values(self, values: Mapping[str, JsonValue]) -> None:
         self._runtime_values = MappingProxyType(dict(values))
         self._deleted_runtime_keys = frozenset()
+        self._invalidate()
 
     def source(self, key: str) -> FieldSource:
         return self._resolution_for(key).source
@@ -122,6 +131,7 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             raise ConfigOwnedKeyError(self._section, key, shadows_db_value=self._db_value_is_shadowed(key))
         self._runtime_values = MappingProxyType({**self._runtime_values, key: value})
         self._deleted_runtime_keys = self._deleted_runtime_keys - frozenset((key,))
+        self._invalidate()
 
     def __delitem__(self, key: str) -> None:
         if key not in self:
@@ -132,12 +142,14 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             {key_: value for key_, value in self._runtime_values.items() if key_ != key}
         )
         self._deleted_runtime_keys = self._deleted_runtime_keys | frozenset((key,))
+        self._invalidate()
 
     def clear(self) -> None:
         self._deleted_runtime_keys = frozenset(key for key in self._keys() if not self.owned_by_config(key))
         self._runtime_values = MappingProxyType(
             {key: value for key, value in self._runtime_values.items() if self.owned_by_config(key)}
         )
+        self._invalidate()
 
     def __iter__(self) -> Iterator[str]:
         return iter(
@@ -163,7 +175,10 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         self._deleted_runtime_keys = self._deleted_runtime_keys - stale
 
     def _keys(self) -> tuple[str, ...]:
-        return tuple(
+        cached: Final = self._keys_cache
+        if cached is not None:
+            return cached
+        keys: Final = tuple(
             dict.fromkeys(
                 (
                     *self._yaml_values,
@@ -172,6 +187,8 @@ class SettingsStore(MutableMapping[str, JsonValue]):
                 )
             )
         )
+        self._keys_cache = keys
+        return keys
 
     def db_value(self, key: str) -> SettingValue:
         return self._db_value(key) if is_resource_list(self._section, key) else ABSENT
@@ -190,8 +207,13 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         )
 
     def _resolution_for(self, key: str) -> Resolved:
+        cached: Final = self._resolved_cache.get(key)
+        if cached is not None:
+            return cached
         yaml_value: Final[SettingValue] = self._yaml_values.get(key, ABSENT)
-        return resolve(yaml_value, self._db_value(key))
+        resolved: Final = resolve(yaml_value, self._db_value(key))
+        self._resolved_cache[key] = resolved
+        return resolved
 
 
 def source_for(settings: SettingsStore, key: str, default: object = None) -> FieldSource:

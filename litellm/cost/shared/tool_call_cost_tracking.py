@@ -186,10 +186,9 @@ class StandardBuiltInToolCostTracking:
         custom_llm_provider: str | None,
         usage: Usage | None,
     ) -> float:
-        from litellm.llms import get_cost_for_google_maps_grounding_request
-
         if usage is None or google_maps_grounding_requests(usage) is None:
             return 0.0
+        from litellm.llms import get_cost_for_google_maps_grounding_request
         model_info, resolved_provider = StandardBuiltInToolCostTracking._resolve_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
@@ -998,15 +997,12 @@ class StandardBuiltInToolCostTracking:
         if isinstance(web_search_options, dict):
             return WebSearchOptions(**cast(WebSearchOptions, web_search_options))
 
-        tools: Final = StandardBuiltInToolCostTracking._get_tools_from_kwargs(
-            kwargs=kwargs, tool_type="web_search_preview"
-        ) or StandardBuiltInToolCostTracking._get_tools_from_kwargs(kwargs=kwargs, tool_type="web_search")
-        if tools:
+        tools: Final[object] = kwargs.get("tools")
+        if isinstance(tools, (list, tuple)):
             # Look for web search tool in the tools array
             for tool in tools:
-                if isinstance(tool, dict):
-                    if StandardBuiltInToolCostTracking._is_web_search_tool_call(tool):
-                        return WebSearchOptions(**cast(WebSearchOptions, tool))
+                if isinstance(tool, dict) and StandardBuiltInToolCostTracking._is_web_search_tool_call(tool):
+                    return WebSearchOptions(**cast(WebSearchOptions, tool))
         return None
 
     _get_web_search_options = get_web_search_options
@@ -1018,12 +1014,11 @@ class StandardBuiltInToolCostTracking:
 
     @staticmethod
     def get_file_search_tool_call(kwargs: Mapping[str, object]) -> FileSearchTool | None:
-        tools: Final = StandardBuiltInToolCostTracking._get_tools_from_kwargs(kwargs, "file_search")
-        if tools:
+        tools: Final[object] = kwargs.get("tools")
+        if isinstance(tools, (list, tuple)):
             for tool in tools:
-                if isinstance(tool, dict):
-                    if StandardBuiltInToolCostTracking._is_file_search_tool_call(tool):
-                        return FileSearchTool(**cast(FileSearchTool, tool))
+                if isinstance(tool, dict) and StandardBuiltInToolCostTracking._is_file_search_tool_call(tool):
+                    return FileSearchTool(**cast(FileSearchTool, tool))
         return None
 
     _get_file_search_tool_call = get_file_search_tool_call

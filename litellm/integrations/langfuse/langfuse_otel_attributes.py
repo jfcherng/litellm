@@ -6,6 +6,7 @@ Relevant Issue: https://github.com/BerriAI/litellm/issues/13764
 
 import json
 from collections.abc import Mapping
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -27,6 +28,11 @@ if TYPE_CHECKING:
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
+
+
+# The OTel logger path writes ``langfuse.observation.input`` itself right after the shared
+# OpenInference attributes, overwriting this message payload; skip building it there.
+_SKIP_SET_MESSAGES: ContextVar[bool] = ContextVar("_langfuse_skip_set_messages", default=False)
 
 
 def serialize_langfuse_datetime(value: datetime) -> str:
@@ -77,6 +83,8 @@ class LangfuseLLMObsOTELAttributes(BaseLLMObsOTELAttributes):
     @staticmethod
     @override
     def set_messages(span: "Span", kwargs: Mapping[str, object]):
+        if _SKIP_SET_MESSAGES.get() and kwargs.get("messages"):
+            return
         prompt: Final = {"messages": kwargs.get("messages")}
         optional_params: Final = kwargs.get("optional_params", {})
         functions: Final = require_attributes(optional_params, _SupportsGet, "get").get("functions")

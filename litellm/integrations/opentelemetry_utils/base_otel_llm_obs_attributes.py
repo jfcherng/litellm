@@ -34,5 +34,9 @@ def safe_set_attribute(span: "Span", key: str, value: object):
     """
     Sets a span attribute safely with OTEL-compliant primitive typing for Arize/Phoenix.
     """
+    value_type: Final = type(value)
+    if value_type is str or value_type is bool or value_type is int or value_type is float:
+        span.set_attribute(key, value)
+        return
     primitive_value: Final = cast_as_primitive_value_type(value)
     span.set_attribute(key, primitive_value)

@@ -113,6 +113,7 @@ from litellm.litellm_core_utils.core_helpers import (
     unbind_budget_reservation_from_callbacks,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
+    fallback_generalizations_version,
     match_capability_generalizations,
     match_fill_missing_generalizations,
 )
@@ -131,6 +132,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry,
     FailedLookup,
     Landing,
+    ModelCostVersion,
     VersionCached,
     changed_in_place,
     model_cost_version,
@@ -1467,6 +1469,13 @@ def _ocr_document_summary(document: object) -> str:
 # Runs once per call to check if the user wants to send their data anywhere - PostHog/Sentry/Slack/etc.
 
 
+_CALLBACK_SCAN_CACHE: Final[dict[str, tuple[object, ...]]] = {}
+
+
+def _callback_list_sig(callbacks: Sequence[object], coroutine_checker: object) -> tuple[object, ...]:
+    return (id(coroutine_checker), tuple(map(id, callbacks)))
+
+
 def function_setup(
     original_function: str,
     rules_obj: Rules,
@@ -1540,45 +1549,90 @@ def function_setup(
                 callback_list = callbacks_to_set_up
             ## ASYNC CALLBACKS - safety net for callbacks added via direct append
             if len(litellm.input_callback) > 0:
-                removed_async_items: list[int] = []
-                for index, callback in enumerate(litellm.input_callback):
-                    if coroutine_checker.is_async_callable(callback):
-                        litellm._async_input_callback.append(callback)
-                        removed_async_items.append(index)
+                input_sig = _callback_list_sig(litellm.input_callback, coroutine_checker)
+                if _CALLBACK_SCAN_CACHE.get("input") != input_sig:
+                    removed_async_items: list[int] = []
+                    for index, callback in enumerate(litellm.input_callback):
+                        if coroutine_checker.is_async_callable(callback):
+                            litellm._async_input_callback.append(callback)
+                            removed_async_items.append(index)
 
-                # Pop the async items from input_callback in reverse order to avoid index issues
-                for index in reversed(removed_async_items):
-                    litellm.input_callback.pop(index)
+                    # Pop the async items from input_callback in reverse order to avoid index issues
+                    for index in reversed(removed_async_items):
+                        litellm.input_callback.pop(index)
+                    _CALLBACK_SCAN_CACHE["input"] = _callback_list_sig(litellm.input_callback, coroutine_checker)
             if len(litellm.success_callback) > 0:
-                removed_async_items = []
-                for index, callback in enumerate(litellm.success_callback):
-                    if coroutine_checker.is_async_callable(callback):
-                        litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
-                        removed_async_items.append(index)
-                    elif callback == "dynamodb" or callback == "openmeter":
-                        # dynamo is an async callback, it's used for the proxy and needs to be async
-                        # we only support async dynamo db logging for acompletion/aembedding since that's used on proxy
-                        litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
-                        removed_async_items.append(index)
-                    elif callback in litellm._known_custom_logger_compatible_callbacks and isinstance(callback, str):
-                        add_custom_logger_callback_to_specific_event(callback, "success")
+                success_sig = _callback_list_sig(litellm.success_callback, coroutine_checker)
+                if _CALLBACK_SCAN_CACHE.get("success") != success_sig and not any(
+                    isinstance(callback, str) for callback in litellm.success_callback
+                ):
+                    removed_async_items = []
+                    for index, callback in enumerate(litellm.success_callback):
+                        if coroutine_checker.is_async_callable(callback):
+                            litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
+                            removed_async_items.append(index)
+                        elif callback == "dynamodb" or callback == "openmeter":
+                            # dynamo is an async callback, it's used for the proxy and needs to be async
+                            # we only support async dynamo db logging for acompletion/aembedding since that's used on proxy
+                            litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
+                            removed_async_items.append(index)
 
-                # Pop the async items from success_callback in reverse order to avoid index issues
-                for index in reversed(removed_async_items):
-                    litellm.success_callback.pop(index)
+                    # Pop the async items from success_callback in reverse order to avoid index issues
+                    for index in reversed(removed_async_items):
+                        litellm.success_callback.pop(index)
+                    _CALLBACK_SCAN_CACHE["success"] = _callback_list_sig(litellm.success_callback, coroutine_checker)
+                elif _CALLBACK_SCAN_CACHE.get("success") != success_sig:
+                    removed_async_items = []
+                    for index, callback in enumerate(litellm.success_callback):
+                        if coroutine_checker.is_async_callable(callback):
+                            litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
+                            removed_async_items.append(index)
+                        elif callback == "dynamodb" or callback == "openmeter":
+                            # dynamo is an async callback, it's used for the proxy and needs to be async
+                            # we only support async dynamo db logging for acompletion/aembedding since that's used on proxy
+                            litellm.logging_callback_manager.add_litellm_async_success_callback(callback)
+                            removed_async_items.append(index)
+                        elif callback in litellm._known_custom_logger_compatible_callbacks and isinstance(callback, str):
+                            add_custom_logger_callback_to_specific_event(callback, "success")
+                    for index in reversed(removed_async_items):
+                        litellm.success_callback.pop(index)
+                    # Preserve the original behaviour for mixed string/object lists by not caching them.
+                    if not any(isinstance(callback, str) for callback in litellm.success_callback):
+                        _CALLBACK_SCAN_CACHE["success"] = _callback_list_sig(
+                            litellm.success_callback, coroutine_checker
+                        )
 
             if len(litellm.failure_callback) > 0:
-                removed_async_items = []
-                for index, callback in enumerate(litellm.failure_callback):
-                    if coroutine_checker.is_async_callable(callback):
-                        litellm.logging_callback_manager.add_litellm_async_failure_callback(callback)
-                        removed_async_items.append(index)
-                    elif callback in litellm._known_custom_logger_compatible_callbacks and isinstance(callback, str):
-                        add_custom_logger_callback_to_specific_event(callback, "failure")
+                failure_sig = _callback_list_sig(litellm.failure_callback, coroutine_checker)
+                if _CALLBACK_SCAN_CACHE.get("failure") != failure_sig and not any(
+                    isinstance(callback, str) for callback in litellm.failure_callback
+                ):
+                    removed_async_items = []
+                    for index, callback in enumerate(litellm.failure_callback):
+                        if coroutine_checker.is_async_callable(callback):
+                            litellm.logging_callback_manager.add_litellm_async_failure_callback(callback)
+                            removed_async_items.append(index)
 
-                # Pop the async items from failure_callback in reverse order to avoid index issues
-                for index in reversed(removed_async_items):
-                    litellm.failure_callback.pop(index)
+                    # Pop the async items from failure_callback in reverse order to avoid index issues
+                    for index in reversed(removed_async_items):
+                        litellm.failure_callback.pop(index)
+                    _CALLBACK_SCAN_CACHE["failure"] = _callback_list_sig(
+                        litellm.failure_callback, coroutine_checker
+                    )
+                elif _CALLBACK_SCAN_CACHE.get("failure") != failure_sig:
+                    removed_async_items = []
+                    for index, callback in enumerate(litellm.failure_callback):
+                        if coroutine_checker.is_async_callable(callback):
+                            litellm.logging_callback_manager.add_litellm_async_failure_callback(callback)
+                            removed_async_items.append(index)
+                        elif callback in litellm._known_custom_logger_compatible_callbacks and isinstance(callback, str):
+                            add_custom_logger_callback_to_specific_event(callback, "failure")
+                    for index in reversed(removed_async_items):
+                        litellm.failure_callback.pop(index)
+                    if not any(isinstance(callback, str) for callback in litellm.failure_callback):
+                        _CALLBACK_SCAN_CACHE["failure"] = _callback_list_sig(
+                            litellm.failure_callback, coroutine_checker
+                        )
         if callbacks_to_set_up:
             get_set_callbacks: Final[Callable[[], Callable[..., None]]] = litellm_utils.get_set_callbacks
             get_set_callbacks()(callback_list=callbacks_to_set_up, function_id=function_id)
@@ -4722,6 +4776,22 @@ def lookup_model_info_for_registration(model: str, custom_llm_provider: str | No
     return _lookup_mapped_model_info(lambda: get_model_info(model=model, custom_llm_provider=custom_llm_provider))
 
 
+@VersionCached
+def _cached_catalog_model_info(
+    model: str, custom_llm_provider: str | None, _rules_version: int
+) -> ModelInfoBase | ModelInfoLookupMiss | FailedLookup[ModelInfoBase | ModelInfoLookupMiss]:
+    try:
+        return get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
+    except ModelNotMappedError:
+        return FailedLookup(ModelInfoLookupMiss(tripped=False))
+
+
+def cached_catalog_model_info(
+    model: str, custom_llm_provider: str | None
+) -> ModelInfoBase | ModelInfoLookupMiss:
+    return _cached_catalog_model_info(model, custom_llm_provider, fallback_generalizations_version())
+
+
 def lookup_catalog_model_info(model: str, custom_llm_provider: str | None) -> ModelInfoBase | ModelInfoLookupMiss:
     return _lookup_mapped_model_info(
         lambda: get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
@@ -5834,7 +5904,7 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
             del schema["additionalProperties"]
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_additional_properties(value)
 
     elif isinstance(schema, list):
@@ -5858,7 +5928,7 @@ def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
             del schema["strict"]
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
@@ -6385,7 +6455,7 @@ def get_optional_params(
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
     provider_config: BaseConfig | None = None
-    if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
+    if custom_llm_provider is not None and custom_llm_provider in LlmProvidersSet:
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
             provider=LlmProviders(custom_llm_provider),
@@ -7763,13 +7833,29 @@ def _get_model_info_from_generalization(
     return None
 
 
-def unmapped_model_generalization(model: str, custom_llm_provider: str | None) -> Mapping[str, object] | None:
+@lru_cache(maxsize=1024)
+def _cached_unmapped_model_generalization(
+    rules_version: int,
+    cost_version: ModelCostVersion,
+    model: str,
+    custom_llm_provider: str | None,
+) -> Mapping[str, object] | None:
     generalization: Final = _get_model_info_from_generalization(
         model=model,
         potential_model_names=get_potential_model_names(model, custom_llm_provider),
         custom_llm_provider=custom_llm_provider,
     )
     return generalization[1] if generalization is not None else None
+
+
+def unmapped_model_generalization(model: str, custom_llm_provider: str | None) -> Mapping[str, object] | None:
+    generalization: Final = _cached_unmapped_model_generalization(
+        fallback_generalizations_version(),
+        model_cost_version(),
+        model,
+        custom_llm_provider,
+    )
+    return None if generalization is None else dict(generalization)
 
 
 def mapped_model_fill_missing(key: str, model_info: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -8661,7 +8747,21 @@ def get_model_info_for_call(
     return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
-get_model_info.cache_clear = _cached_get_model_info.cache_clear
+def _clear_model_info_caches() -> None:
+    _cached_get_model_info.cache_clear()
+    _cached_catalog_model_info.cache_clear()
+    _cached_unmapped_model_generalization.cache_clear()
+    try:
+        from litellm.cost.shared.model_info import clear_model_info_for_cost_cache
+        from litellm.cost.shared.model_resolution import clear_model_resolution_caches
+
+        clear_model_info_for_cost_cache()
+        clear_model_resolution_caches()
+    except Exception:  # pragma: no cover - cost modules are optional during early startup
+        pass
+
+
+get_model_info.cache_clear = _clear_model_info_caches
 get_model_info.cache_info = _cached_get_model_info.cache_info
 
 
@@ -10204,6 +10304,16 @@ def get_logging_id(start_time, response_obj):
         return None
 
 
+def _base_model_from_call_metadata(metadata: object) -> str | None:
+    if metadata is None:
+        return None
+    model_info: Final = cast(Mapping[str, object], metadata).get("model_info")  # pyright: ignore[reportAttributeAccessIssue]
+    if not model_info:
+        return None
+    base_model: Final = cast(Mapping[str, object], model_info).get("base_model")  # pyright: ignore[reportAttributeAccessIssue]
+    return base_model if isinstance(base_model, str) else None
+
+
 def get_base_model_from_metadata(model_call_details: Mapping[str, object] | None = None) -> str | None:
     if model_call_details is None:
         return None
@@ -10213,18 +10323,19 @@ def get_base_model_from_metadata(model_call_details: Mapping[str, object] | None
         if isinstance(base_model, str):
             return base_model
         metadata: Final = cast(Mapping[str, object], litellm_params.get("metadata") or {})
-        base_model_metadata_getter: Final[_BaseModelFromMetadataGetter] = (
-            litellm_utils.get_base_model_from_litellm_call_metadata
-        )
-        base_model_from_metadata: Final = base_model_metadata_getter(metadata=metadata)
-        if base_model_from_metadata is not None:
-            return base_model_from_metadata
-
+        model_info: Final = metadata.get("model_info") if metadata is not None else None
+        if model_info:
+            base_model_from_metadata: Final = cast(Mapping[str, object], model_info).get("base_model")
+            if isinstance(base_model_from_metadata, str):
+                return base_model_from_metadata
         litellm_metadata: Final = cast(Mapping[str, object], litellm_params.get("litellm_metadata", {}))
-        litellm_metadata_getter: Final[_BaseModelFromMetadataGetter] = (
-            litellm_utils.get_base_model_from_litellm_call_metadata
-        )
-        return litellm_metadata_getter(metadata=litellm_metadata)
+        if litellm_metadata is None:
+            return None
+        model_info = litellm_metadata.get("model_info")
+        if not model_info:
+            return None
+        base_model_from_litellm_metadata: Final = cast(Mapping[str, object], model_info).get("base_model")
+        return base_model_from_litellm_metadata if isinstance(base_model_from_litellm_metadata, str) else None
     return None
 
 

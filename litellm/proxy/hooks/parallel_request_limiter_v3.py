@@ -840,6 +840,7 @@ class RequestRateLimiterStash:
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     native_state: "ParallelRequestLimiterState | None" = None
+    native_nothing_held: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -1401,6 +1402,8 @@ class ParallelRequestLimiterHook(CustomLogger):
             callback_kwargs: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(callback_kwargs))
             turn: Final = stash is None and _is_socket_turn(callback_kwargs)
+            if stash is not None and stash.native_nothing_held:
+                return
             native_state = _native_state(self, get_request_stash() if turn else stash)
             await self.native_companion.log_success(
                 native_state,
@@ -1461,6 +1464,8 @@ class ParallelRequestLimiterHook(CustomLogger):
             if stash is not None and isinstance(exception, BaseException) and is_stream_ttft_expiry(exception):
                 return
             turn: Final = stash is None and _is_socket_turn(failed_call)
+            if stash is not None and stash.native_nothing_held:
+                return
             native_state: Final = _native_state(self, get_request_stash() if turn else stash)
             if native_state is None and not turn:
                 return
@@ -1536,7 +1541,10 @@ class ParallelRequestLimiterHook(CustomLogger):
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_request_parallel_slot(self) -> None:
-        native_state: Final = _native_state(self, get_request_stash())
+        stash: Final = get_request_stash()
+        if stash is not None and stash.native_nothing_held:
+            return
+        native_state: Final = _native_state(self, stash)
         if native_state is not None:
             await self.native_companion.release_on_disconnect(native_state)
 
@@ -1571,7 +1579,10 @@ class ParallelRequestLimiterHook(CustomLogger):
         try:
             if reporting_nested_tool_call_failure():
                 return
-            native_state: Final = _native_state(self, get_request_stash())
+            stash: Final = get_request_stash()
+            if stash is not None and stash.native_nothing_held:
+                return
+            native_state: Final = _native_state(self, stash)
             if native_state is None:
                 return
             await self.native_companion.log_post_call_failure(
@@ -3109,6 +3120,8 @@ async def release_stashed_parallel_slot(
     release: SlotRelease | None = None,
 ) -> None:
     if stash is None:
+        return
+    if stash.native_nothing_held and stash.parallel_slot is None:
         return
     async with stash.parallel_slot_release_lock:
         if _ended_before_slot_reuse(round_ended_at, stash.parallel_slot_reused_at):

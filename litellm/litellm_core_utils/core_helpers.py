@@ -141,6 +141,19 @@ _LAX_BOOL: Final = TypeAdapter(bool)
 
 
 def as_str_mapping(value: object) -> Mapping[str, object] | None:
+    value_type = type(value)
+    if value_type is dict:
+        return value
+    if (
+        value_type is str
+        or value is None
+        or value_type is int
+        or value_type is float
+        or value_type is bool
+        or value_type is list
+        or value_type is tuple
+    ):
+        return None
     return value if isinstance(value, (dict, Mapping)) else None
 
 
@@ -156,9 +169,12 @@ def loads_json_object(payload: str | bytes | bytearray) -> Mapping[str, object] 
     if not opens_object:
         return None
     try:
-        return as_str_mapping(_DECODED_JSON.validate_python(json.loads(payload)))
+        decoded: Final = json.loads(payload)
     except (ValueError, RecursionError):
         return None
+    # json.loads only builds builtin JSON values (str-keyed dict, list, str, int, float, bool, None);
+    # pydantic's object/str-mapping validation is the identity for those, so keep the dict directly.
+    return decoded if type(decoded) is dict else None
 
 
 _JSON_NESTING_ALWAYS_DECODABLE: Final = 100

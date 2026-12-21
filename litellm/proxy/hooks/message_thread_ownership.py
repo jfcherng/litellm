@@ -342,6 +342,15 @@ class MessageThreadOwnership(CustomLogger):
             await self._record_owner(message_id, user_api_key_dict, _sent_anthropic_beta(data))
         return response
 
+    def _streaming_iterator_hook_is_noop(
+        self,
+        user_api_key_dict: "UserAPIKeyAuth",
+        request_data: Mapping[str, object],
+    ) -> bool:
+        """A request that records no owner gives the hook below nothing to scan or store, so its pass-through
+        layer can be left out of the stream chain."""
+        return not _records_owner(request_data)
+
     async def async_post_call_streaming_iterator_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # the proxy streams bytes, str and dict chunks here, not the base's ModelResponseStream
         self,
         user_api_key_dict: "UserAPIKeyAuth",

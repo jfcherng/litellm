@@ -465,6 +465,13 @@ class ResponsesIDSecurity(CustomLogger):
             return self._advertised_response(response, user_api_key_dict, data)
         return response
 
+    def _streaming_iterator_hook_is_noop(
+        self, user_api_key_dict: "UserAPIKeyAuth", request_data: Mapping[str, object]
+    ) -> bool:
+        """Only the Responses API routes stream ids this hook re-encrypts; on any other route the hook below
+        passes every chunk through unchanged."""
+        return not _streams_response_ids(user_api_key_dict.request_route)
+
     async def async_post_call_streaming_iterator_hook(
         self, user_api_key_dict: "UserAPIKeyAuth", response: AsyncIterable[object], request_data: dict[str, object]
     ) -> AsyncGenerator[object, None]:

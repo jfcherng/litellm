@@ -48,6 +48,18 @@ def response_ms_since_logging_start(logging_obj: LiteLLMLoggingObject) -> float 
 def _union_duration_ms(windows: object, lower: float, upper: float) -> float | None:
     if not isinstance(windows, (list, tuple)):
         return None
+    if len(windows) == 1:
+        window = windows[0]
+        if (
+            isinstance(window, (list, tuple))
+            and len(window) == 2
+            and isinstance(window[0], (int, float))
+            and isinstance(window[1], (int, float))
+        ):
+            start = max(lower, float(window[0]))
+            end = min(upper, float(window[1]))
+            return (end - start) * 1000 if start < end else None
+        return None
     clipped: Final[tuple[tuple[float, float], ...]] = tuple(
         (max(lower, float(window[0])), min(upper, float(window[1])))
         for window in windows
@@ -85,9 +97,14 @@ def response_timing_metrics(
     the provider call (``llm_api_duration_ms``). It is omitted when neither duration was recorded,
     and when ``include_overhead`` is False because the two durations cover different windows.
     """
-    timing_window: Final = _timing_window_start(start_time, logging_obj)
-    window_start: Final = timing_window[0]
-    receive_anchored: Final = timing_window[1]
+    metadata: Final[Mapping[str, object]] = get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
+    received_at: Final = metadata.get("litellm_received_at")
+    if isinstance(received_at, datetime.datetime):
+        window_start: Final = received_at
+        receive_anchored: Final = True
+    else:
+        window_start = start_time
+        receive_anchored = False
     total_response_time_ms: Final = (end_time.timestamp() - window_start.timestamp()) * 1000
     if not include_overhead:
         return {"_response_ms": total_response_time_ms}
@@ -97,7 +114,6 @@ def response_timing_metrics(
         if caching_details is not None and caching_details.get("cache_hit") is True
         else None
     )
-    metadata: Final[Mapping[str, object]] = get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
     llm_api_duration_ms: Final = logging_obj.model_call_details.get("llm_api_duration_ms")
     if cache_duration_ms is not None:
         overhead_ms: float | None = total_response_time_ms - cache_duration_ms
@@ -125,6 +141,8 @@ _OPAQUE_REQUEST_KWARGS: Final = TypeAdapter(object)
 
 
 def _hidden_params_mapping(hidden_params: object) -> Mapping[str, object]:
+    if type(hidden_params) is dict:
+        return hidden_params
     try:
         return _HIDDEN_PARAMS_DICT.validate_python(hidden_params)
     except ValidationError:
@@ -211,7 +229,7 @@ class ResponseMetadata:
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(
-                get_api_base(model=model or "", optional_params=_OPAQUE_REQUEST_KWARGS.validate_python(kwargs)),
+                get_api_base(model=model or "", optional_params=kwargs),
                 logging_obj,
             ),
             "model_id": model_id,
@@ -221,9 +239,10 @@ class ResponseMetadata:
                 router_model_id=model_id,
                 cache_hit=cache_hit,
             ),
-            "additional_headers": process_response_headers(
-                self._get_additional_headers_from_hidden_params() or {},
-                preserve_litellm_internal_headers=True,
+            "additional_headers": (
+                process_response_headers(existing_headers, preserve_litellm_internal_headers=True)
+                if (existing_headers := self._get_additional_headers_from_hidden_params())
+                else {}
             ),
             "litellm_model_name": model,
             "provider_response_model": _existing_provider_response_model(self.result)
@@ -256,9 +275,11 @@ class ResponseMetadata:
         end_time: datetime.datetime,
         logging_obj: LiteLLMLoggingObject,
         include_overhead: bool = True,
+        timing_metrics: Mapping[str, float] | None = None,
     ) -> None:
         """Set response timing metrics"""
-        timing_metrics: Final = response_timing_metrics(start_time, end_time, logging_obj, include_overhead)
+        if timing_metrics is None:
+            timing_metrics = response_timing_metrics(start_time, end_time, logging_obj, include_overhead)
         total_response_time_ms: Final = timing_metrics["_response_ms"]
 
         # Set total response time if supported
@@ -374,8 +395,9 @@ def update_response_metadata(
         )
         return
 
+    timing_metrics: Final = response_timing_metrics(start_time, end_time, logging_obj, include_overhead)
     metadata: Final = ResponseMetadata(result)
-    metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
+    metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead, timing_metrics=timing_metrics)
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
     if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
@@ -383,8 +405,15 @@ def update_response_metadata(
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
         # ``_hidden_params``, so the logging payload reads the timing from the logging object
+        stamped_overhead_ms: Final = (
+            None
+            if include_overhead
+            else (getattr(logging_obj, "response_timing_metrics", None) or {}).get("litellm_overhead_time_ms")
+        )
         logging_obj.set_response_timing_metrics(
-            _logging_obj_timing_metrics(start_time, end_time, logging_obj, include_overhead)
+            timing_metrics
+            if stamped_overhead_ms is None
+            else {**timing_metrics, "litellm_overhead_time_ms": stamped_overhead_ms}
         )
 
 

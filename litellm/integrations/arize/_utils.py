@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
+from litellm.integrations._safe_dumps_cache import cached_json_dumps, cached_safe_dumps
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardLoggingPayload
@@ -467,7 +468,7 @@ def _set_tool_attributes(span: "Span", optional_tools: object, metadata_tools: o
                 safe_set_attribute(
                     span,
                     f"{SpanAttributes.LLM_TOOLS}.{idx}.parameters",
-                    json.dumps(params),
+                    cached_json_dumps(params, "arize.tool_params"),
                 )
 
     metadata_tool_list: Final = as_object_list(metadata_tools)
@@ -582,7 +583,7 @@ def _sanitize_optional_params(optional_params: object) -> Mapping[object, object
 
 def _set_metadata_attributes(span: "Span", metadata: object | None, span_attrs: type[SpanAttributes]) -> None:
     if metadata is not None:
-        safe_set_attribute(span, span_attrs.METADATA, safe_dumps(metadata))
+        safe_set_attribute(span, span_attrs.METADATA, cached_safe_dumps(metadata, "arize.metadata"))
 
 
 def _extract_metadata_tools(metadata: object | None) -> object:
@@ -643,7 +644,9 @@ def _set_model_params(span: "Span", model_params: object, span_attrs: type[SpanA
     if not model_params:
         return
 
-    safe_set_attribute(span, span_attrs.LLM_INVOCATION_PARAMETERS, safe_dumps(model_params))
+    safe_set_attribute(
+        span, span_attrs.LLM_INVOCATION_PARAMETERS, cached_safe_dumps(model_params, "arize.model_params")
+    )
     if _getter_of(model_params).get("user"):
         user_id: Final = _getter_of(model_params).get("user")
         if user_id is not None:

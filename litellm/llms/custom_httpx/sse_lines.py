@@ -81,3 +81,20 @@ async def aiter_sse_lines(text_chunks: AsyncIterable[str]) -> AsyncIterator[str]
             yield line
     for line in splitter.flush():
         yield line
+
+
+async def aiter_sse_payload_lines(text_chunks: AsyncIterable[str]) -> AsyncIterator[str]:
+    """``aiter_sse_lines`` without the empty separator lines between SSE events.
+
+    The model response iterators discard empty lines anyway; skipping them at the source
+    avoids an async-generator resume per SSE blank line. Non-empty non-payload lines are
+    still yielded so the receiver applies the same payload check as before.
+    """
+    splitter: Final = _SSELineSplitter()
+    async for text in text_chunks:
+        for line in splitter.feed(text):
+            if line:
+                yield line
+    for line in splitter.flush():
+        if line:
+            yield line

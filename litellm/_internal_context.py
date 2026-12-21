@@ -88,8 +88,10 @@ def in_post_response_phase() -> bool:
 
 def _restore(var: ContextVar[_T], token: Token[_T]) -> None:
     """Reset ``var``; a coroutine the GC closes from another context has no value left to restore."""
-    with suppress(ValueError):
+    try:
         var.reset(token)
+    except ValueError:
+        pass
 
 
 @contextmanager
@@ -111,28 +113,53 @@ def with_service_target(
 ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     """Run calls under the target, or the inherited target when ``preserve_existing`` is true."""
 
-    def call_target() -> str:
-        if preserve_existing:
-            return current_service_target() or target
-        return target
-
     def decorate(fn: Callable[_P, _R]) -> Callable[_P, _R]:
         if inspect.iscoroutinefunction(fn):
             awaitable_fn: Final[Callable[_P, Awaitable[object]]] = cast(  # cast-ok: checked by iscoroutinefunction
                 "Callable[_P, Awaitable[object]]", fn
             )
 
+            if preserve_existing:
+
+                @wraps(fn)
+                async def run_async_preserve(*args: _P.args, **kwargs: _P.kwargs) -> object:
+                    token: Final = _service_target.set(_service_target.get() or target)
+                    try:
+                        return await awaitable_fn(*args, **kwargs)
+                    finally:
+                        _restore(_service_target, token)
+
+                return cast("Callable[_P, _R]", run_async_preserve)
+
             @wraps(fn)
             async def run_async(*args: _P.args, **kwargs: _P.kwargs) -> object:
-                with service_target(call_target()):
+                token: Final = _service_target.set(target)
+                try:
                     return await awaitable_fn(*args, **kwargs)
+                finally:
+                    _restore(_service_target, token)
 
             return cast("Callable[_P, _R]", run_async)  # cast-ok: same coroutine-returning signature as ``fn``
 
+        if preserve_existing:
+
+            @wraps(fn)
+            def run_preserve(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+                token: Final = _service_target.set(_service_target.get() or target)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    _restore(_service_target, token)
+
+            return run_preserve
+
         @wraps(fn)
         def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-            with service_target(call_target()):
+            token: Final = _service_target.set(target)
+            try:
                 return fn(*args, **kwargs)
+            finally:
+                _restore(_service_target, token)
 
         return run
 

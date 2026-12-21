@@ -50,6 +50,7 @@ class PrometheusLabelFactoryContext:
     """
 
     __slots__ = (
+        "_labels_cache",
         "_resolved_end_user",
         "custom_by_sanitized_key",
         "enum_values",
@@ -61,22 +62,28 @@ class PrometheusLabelFactoryContext:
 
     def __init__(self, enum_values: UserAPIKeyLabelValues) -> None:
         self.enum_values = enum_values
-        enum_dict: Final = enum_values.model_dump()
+        if type(enum_values) is UserAPIKeyLabelValues:
+            enum_dict: Mapping[str, object] = enum_values.__dict__
+        else:
+            enum_dict = enum_values.model_dump()
         self.sanitized_enum: dict[str, str | None] = {
-            k: sanitize_prometheus_label_value(v) for k, v in enum_dict.items()
+            k: None if v is None else sanitize_prometheus_label_value(v) for k, v in enum_dict.items()
         }
         self.custom_by_sanitized_key: dict[str, str | None] = {}
-        if enum_values.custom_metadata_labels is not None:
-            for key, value in enum_values.custom_metadata_labels.items():
+        custom_metadata_labels: Final = enum_values.custom_metadata_labels
+        if custom_metadata_labels:
+            for key, value in custom_metadata_labels.items():
                 sk = sanitize_prometheus_label_name(key)
                 self.custom_by_sanitized_key[sk] = sanitize_prometheus_label_value(value)
         self.tag_labels: dict[str, str | None] = {}
-        if enum_values.tags is not None:
+        tags: Final = enum_values.tags
+        if tags is not None:
             # Late import avoids circular import: ``prometheus`` imports this module.
             from litellm.integrations.prometheus import get_custom_labels_from_tags
 
-            for k, v in get_custom_labels_from_tags(enum_values.tags).items():
+            for k, v in get_custom_labels_from_tags(tags).items():
                 self.tag_labels[k] = sanitize_prometheus_label_value(v)
+        self._labels_cache: dict[int, dict[str, str | None]] = {}
         # Use a dedicated sentinel so `None` can be cached as a computed result.
         self._resolved_end_user: object = self._END_USER_NOT_COMPUTED
 

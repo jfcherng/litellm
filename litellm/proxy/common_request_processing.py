@@ -986,8 +986,9 @@ _UNSENDABLE_HEADER_CHARACTERS: Final = frozenset("\x00\n\v\f\r")
 
 def _sendable_header_value(value: str) -> str | None:
     field_value: Final = value.strip(" \t")
-    if any(ord(character) > 0xFF or character in _UNSENDABLE_HEADER_CHARACTERS for character in field_value):
-        return None
+    for character in field_value:
+        if ord(character) > 0xFF or character in _UNSENDABLE_HEADER_CHARACTERS:
+            return None
     return field_value
 
 
@@ -3499,13 +3500,18 @@ class ProxyBaseLLMRequestProcessing:
                 headers.update(logging_caching_headers)
 
         try:
-            present: Final = {key: str(value) for key, value in headers.items() if value not in exclude_values}
+            sendable_headers: dict[str, str] = {}
+            for key, value in headers.items():
+                if value in exclude_values:
+                    continue
+                text: Final = value if type(value) is str else str(value)
+                sendable: Final = _sendable_header_value(text)
+                if sendable is not None:
+                    sendable_headers[key] = sendable
         except Exception as e:
             verbose_proxy_logger.error("Error setting custom headers: %s", e)
             return {}
-        return {
-            key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
-        }
+        return sendable_headers
 
     @staticmethod
     async def build_litellm_proxy_success_headers_from_llm_response(
@@ -6161,8 +6167,9 @@ class ProxyBaseLLMRequestProcessing:
         _hold_stream_failures(timing_sink)
         try:
             str_so_far = ""
+            overhead_done = timing_sink is None
             async for chunk in guarded_stream:
-                chunk_received_at = time.perf_counter()
+                chunk_received_at = 0.0 if overhead_done else time.perf_counter()
                 # ``.format(chunk)`` was previously evaluated for every chunk
                 # regardless of log level; gate it behind the level check.
                 if debug_enabled:
@@ -6200,12 +6207,18 @@ class ProxyBaseLLMRequestProcessing:
                 # awaited above, so a cancellation during it still leaves this
                 # False and refunds. A keepalive ping carries no provider output,
                 # so it must not suppress that refund.
-                delivered_chunk = delivered_chunk or chunk != STREAM_SSE_KEEPALIVE_PING_BYTES
+                is_provider_output: Final = chunk != STREAM_SSE_KEEPALIVE_PING_BYTES
+                delivered_chunk = delivered_chunk or is_provider_output
                 serialized = serialize_chunk(chunk)
-                recent_tail = advance_sse_tail(recent_tail, serialized)
-                ProxyBaseLLMRequestProcessing.record_first_chunk_overhead(
-                    timing_sink, chunk_received_at, is_provider_output=chunk != STREAM_SSE_KEEPALIVE_PING_BYTES
-                )
+                if type(serialized) is str:
+                    recent_tail = (recent_tail + serialized[-4:].encode())[-4:]
+                else:
+                    recent_tail = advance_sse_tail(recent_tail, serialized)
+                if not overhead_done and is_provider_output:
+                    ProxyBaseLLMRequestProcessing.record_first_chunk_overhead(
+                        timing_sink, chunk_received_at, is_provider_output=True
+                    )
+                    overhead_done = True
                 yield serialized
             held_tail: Final = flush_tail() if flush_tail is not None else b""
             if held_tail:

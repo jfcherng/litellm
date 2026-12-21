@@ -149,10 +149,77 @@ def generate_id() -> str:
 _generate_id = generate_id
 
 
+_ATTRIBUTE_MISSING: Final = object()
+_OBJECT_SETATTR: Final = object.__setattr__
+_DELTA_BASE_FIELDS_SET: Final = frozenset(
+    {"content", "role", "function_call", "tool_calls", "audio", "images", "annotations"}
+)
+_MRS_DECLARED_FIELDS: Final = frozenset(
+    {"id", "created", "model", "object", "system_fingerprint", "choices", "provider_specific_fields"}
+)
+_USAGE_BASE_FIELDS_SET: Final = frozenset(
+    {"completion_tokens", "prompt_tokens", "total_tokens", "completion_tokens_details", "prompt_tokens_details"}
+)
+_MESSAGE_ROLES: Final = frozenset({"assistant", "user", "system", "tool", "function"})
+_CHOICES_BASE_FIELDS_SET: Final = frozenset(
+    {"finish_reason", "index", "message", "logprobs", "provider_specific_fields"}
+)
+_MODEL_RESPONSE_BASE_FIELDS_SET: Final = frozenset({"id", "created", "model", "object", "choices"})
+
+
+def _ensure_model_built(cls: type[BaseModel]) -> None:
+    """Compile a deferred pydantic model, as its validator would on first validation."""
+    if not cls.__pydantic_complete__:
+        cls.model_rebuild()
+
+
+_PRIVATE_DESCRIPTOR_CACHE: dict[tuple[type, str], object] = {}
+
+
+def _model_getattr(self: BaseModel, name: str) -> Any:
+    """Fast pydantic ``__getattr__`` for models whose unset/extra fields are read hot.
+
+    Mirrors ``pydantic.BaseModel.__getattr__`` but checks ``__pydantic_extra__``
+    first without pydantic's per-call attribute indirections, and falls back to
+    pydantic's own implementation for everything else (private attrs, class
+    attrs, error messages).
+    """
+    if name == "__pydantic_extra__":
+        return OpenAIObject.__getattr__(self, name)
+    try:
+        extra: Final = self.__pydantic_extra__
+    except AttributeError:
+        return OpenAIObject.__getattr__(self, name)
+    if extra is not None:
+        value: Final = extra.get(name, _ATTRIBUTE_MISSING)
+        if value is not _ATTRIBUTE_MISSING:
+            return value
+    cls: Final = type(self)
+    private_attributes: Final = cls.__private_attributes__
+    if private_attributes and name in private_attributes:
+        key: Final = (cls, name)
+        descriptor: Final = _PRIVATE_DESCRIPTOR_CACHE.get(key, _ATTRIBUTE_MISSING)
+        if descriptor is _ATTRIBUTE_MISSING:
+            attribute: Final = private_attributes[name]
+            descriptor = attribute if hasattr(attribute, "__get__") else None
+            _PRIVATE_DESCRIPTOR_CACHE[key] = descriptor
+        if descriptor is not None:
+            return descriptor.__get__(self, cls)  # pyright: ignore[reportAttributeAccessIssue]
+        private: Final = object.__getattribute__(self, "__pydantic_private__")
+        if private is not None:
+            value = private.get(name, _ATTRIBUTE_MISSING)
+            if value is not _ATTRIBUTE_MISSING:
+                return value
+        raise AttributeError(f"{cls.__name__!r} object has no attribute {name!r}")
+    return object.__getattribute__(self, name)
+
+
 class SafeAttributeModel:
     """
     A base model that provides safe attribute access.
     """
+
+    __getattr__ = _model_getattr
 
     def __delattr__(self, name) -> None:
         # Dropping an unset optional field stored in __dict__ goes straight to
@@ -1582,6 +1649,49 @@ class Message(SafeAttributeModel, OpenAIObject):
         annotations: list[ChatCompletionAnnotation] | None = None,
         **params,
     ) -> None:
+        if (
+            type(self) is Message
+            and not params
+            and (content is None or type(content) is str)
+            and (role is None or (type(role) is str and (role == "" or role in _MESSAGE_ROLES)))
+            and function_call is None
+            and (tool_calls is None or (isinstance(tool_calls, (list, tuple)) and len(tool_calls) == 0))
+            and audio is None
+            and images is None
+            and reasoning_content is None
+            and thinking_blocks is None
+            and reasoning_items is None
+            and annotations is None
+            and (
+                provider_specific_fields is None
+                or (
+                    type(provider_specific_fields) is dict
+                    and (
+                        not provider_specific_fields
+                        or all(isinstance(key, str) for key in provider_specific_fields)
+                    )
+                )
+            )
+        ):
+            cls: Final = type(self)
+            if not cls.__pydantic_complete__:
+                _ensure_model_built(cls)
+            values: dict[str, Any] = {
+                "content": content,
+                "role": role or "assistant",
+                "tool_calls": None,
+                "function_call": None,
+                "provider_specific_fields": provider_specific_fields if provider_specific_fields else None,
+            }
+            fields_set: Final[set[str]] = {"content", "role", "function_call", "tool_calls"}
+            if provider_specific_fields:
+                fields_set.add("provider_specific_fields")
+            object.__setattr__(self, "__dict__", values)
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
+            object.__setattr__(self, "__pydantic_extra__", {})
+            object.__setattr__(self, "__pydantic_private__", None)
+            return
+
         init_values: Final[dict[str, Any]] = {
             "content": content,
             "role": role or "assistant",  # handle null input
@@ -1674,6 +1784,33 @@ class Message(SafeAttributeModel, OpenAIObject):
             return self.dict()
 
 
+def _coerce_delta_tool_calls(
+    tool_calls: Sequence[object],
+) -> list[ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall]:
+    coerced_tool_calls: list[ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall] = []
+    current_index = 0
+    for tool_call in tool_calls:
+        if isinstance(tool_call, dict):
+            if tool_call.get("index", None) is None:
+                tool_call["index"] = current_index
+                current_index += 1
+            if is_custom_tool_call_dict(tool_call):
+                coerced_tool_calls.append(
+                    ChatCompletionDeltaCustomToolCall(
+                        **MappingProxyType(
+                            {k: v for k, v in tool_call.items() if not (k == "function" and v is None)}
+                        )
+                    )
+                )
+            else:
+                if tool_call.get("type", None) is None:
+                    tool_call["type"] = "function"
+                coerced_tool_calls.append(ChatCompletionDeltaToolCall(**tool_call))
+        elif isinstance(tool_call, (ChatCompletionDeltaToolCall, ChatCompletionDeltaCustomToolCall)):
+            coerced_tool_calls.append(tool_call)
+    return coerced_tool_calls
+
+
 class Delta(SafeAttributeModel, OpenAIObject):
     if TYPE_CHECKING:
         # Stored in __pydantic_extra__ at runtime (extra='allow'), set directly in
@@ -1714,6 +1851,69 @@ class Delta(SafeAttributeModel, OpenAIObject):
         if reasoning_content is None and "reasoning" in params:
             reasoning_content = params.pop("reasoning", None)
 
+        provider_specific_fields_missing: Final = "provider_specific_fields" not in params
+        provider_specific_fields: Final = None if provider_specific_fields_missing else params["provider_specific_fields"]
+        if (
+            type(self) is Delta
+            and (reasoning_content is None or type(reasoning_content) is str)
+            and (thinking_blocks is None or (type(thinking_blocks) is list and not thinking_blocks))
+            and (reasoning_items is None or (type(reasoning_items) is list and not reasoning_items))
+            and (
+                provider_specific_fields_missing
+                or provider_specific_fields is None
+                or (
+                    isinstance(provider_specific_fields, dict)
+                    and all(isinstance(k, str) for k in provider_specific_fields)
+                )
+            )
+        ):
+            cls: Final = type(self)
+            if not cls.__pydantic_complete__:
+                _ensure_model_built(cls)
+            if isinstance(function_call, dict):
+                function_call = FunctionCall(**function_call)
+            if tool_calls is not None and isinstance(tool_calls, (list, tuple)):
+                tool_calls = _coerce_delta_tool_calls(tool_calls)
+            extra: dict[str, Any]
+            if not params:
+                extra = {}
+                fields_set: Final[set[str]] = set(_DELTA_BASE_FIELDS_SET)
+            else:
+                fields_set = set(_DELTA_BASE_FIELDS_SET)
+                fields_set.update(params)
+                if provider_specific_fields_missing:
+                    extra = params
+                else:
+                    extra = {k: v for k, v in params.items() if k != "provider_specific_fields"}
+            extra["content"] = content
+            extra["role"] = role
+            extra["function_call"] = function_call
+            extra["tool_calls"] = tool_calls
+            extra["audio"] = audio
+            if images is not None and len(images) > 0:
+                extra["images"] = images
+            if annotations is not None:
+                extra["annotations"] = annotations
+            if reasoning_content is None and thinking_blocks is None and reasoning_items is None:
+                values: dict[str, Any] = {"provider_specific_fields": provider_specific_fields}
+            else:
+                values = {}
+                if reasoning_content is not None:
+                    values["reasoning_content"] = reasoning_content
+                    fields_set.add("reasoning_content")
+                if thinking_blocks is not None:
+                    values["thinking_blocks"] = thinking_blocks
+                    fields_set.add("thinking_blocks")
+                if reasoning_items is not None:
+                    values["reasoning_items"] = reasoning_items
+                    fields_set.add("reasoning_items")
+                values["provider_specific_fields"] = provider_specific_fields
+            _OBJECT_SETATTR(self, "__dict__", values)
+            _OBJECT_SETATTR(self, "__pydantic_fields_set__", fields_set)
+            _OBJECT_SETATTR(self, "__pydantic_extra__", extra)
+            _OBJECT_SETATTR(self, "__pydantic_private__", None)
+            return
+
         super().__init__(**params)
         add_provider_specific_fields(self, params.get("provider_specific_fields", {}))
 
@@ -1721,28 +1921,7 @@ class Delta(SafeAttributeModel, OpenAIObject):
             function_call = FunctionCall(**function_call)
 
         if tool_calls is not None and isinstance(tool_calls, (list, tuple)):
-            coerced_tool_calls: list[ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall] = []
-            current_index = 0
-            for tool_call in tool_calls:
-                if isinstance(tool_call, dict):
-                    if tool_call.get("index", None) is None:
-                        tool_call["index"] = current_index
-                        current_index += 1
-                    if is_custom_tool_call_dict(tool_call):
-                        coerced_tool_calls.append(
-                            ChatCompletionDeltaCustomToolCall(
-                                **MappingProxyType(
-                                    {k: v for k, v in tool_call.items() if not (k == "function" and v is None)}
-                                )
-                            )
-                        )
-                    else:
-                        if tool_call.get("type", None) is None:
-                            tool_call["type"] = "function"
-                        coerced_tool_calls.append(ChatCompletionDeltaToolCall(**tool_call))
-                elif isinstance(tool_call, (ChatCompletionDeltaToolCall, ChatCompletionDeltaCustomToolCall)):
-                    coerced_tool_calls.append(tool_call)
-            tool_calls = coerced_tool_calls
+            tool_calls = _coerce_delta_tool_calls(tool_calls)
 
         # Build the per-chunk state directly instead of round-tripping every
         # field through pydantic's __setattr__/__delattr__ (the dominant
@@ -1829,6 +2008,69 @@ class Choices(SafeAttributeModel, OpenAIObject):
         provider_specific_fields: dict[str, Any] | None = None,
         **params: object,
     ) -> None:
+        if (
+            type(self) is Choices
+            and logprobs is None
+            and (finish_reason is None or type(finish_reason) is str)
+            and (index is None or type(index) is int)
+            and (
+                provider_specific_fields is None
+                or (
+                    type(provider_specific_fields) is dict
+                    and (
+                        not provider_specific_fields
+                        or all(isinstance(key, str) for key in provider_specific_fields)
+                    )
+                )
+            )
+            and (
+                message is None
+                or isinstance(message, (Message, dict, BaseModel))
+            )
+        ):
+            cls: Final = type(self)
+            if not cls.__pydantic_complete__:
+                _ensure_model_built(cls)
+            if finish_reason is None:
+                mapped_finish_reason = "stop"
+                resolved_provider_fields = provider_specific_fields
+            else:
+                mapped_finish_reason = map_finish_reason(finish_reason)
+                if finish_reason != mapped_finish_reason:
+                    resolved_provider_fields = dict(provider_specific_fields) if provider_specific_fields else {}
+                    resolved_provider_fields["native_finish_reason"] = finish_reason
+                else:
+                    resolved_provider_fields = provider_specific_fields
+            if message is None:
+                message_value = Message()
+            elif isinstance(message, Message):
+                message_value = message
+            elif isinstance(message, dict):
+                message_value = Message(**message)
+            else:
+                dump = message.model_dump() if hasattr(message, "model_dump") else message.dict()
+                message_value = Message(**dump)
+            values: dict[str, Any] = {
+                "finish_reason": mapped_finish_reason,
+                "index": 0 if index is None else index,
+                "message": message_value,
+            }
+            if resolved_provider_fields is not None:
+                values["provider_specific_fields"] = dict(resolved_provider_fields)
+            extra: dict[str, Any] = params
+            if enhancements is not None:
+                extra["enhancements"] = enhancements
+            fields_set: Final[set[str]] = set(_CHOICES_BASE_FIELDS_SET)
+            if params:
+                fields_set.update(params)
+            if enhancements is not None:
+                fields_set.add("enhancements")
+            object.__setattr__(self, "__dict__", values)
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
+            object.__setattr__(self, "__pydantic_extra__", extra)
+            object.__setattr__(self, "__pydantic_private__", None)
+            return
+
         if finish_reason is not None:
             mapped: Final = map_finish_reason(finish_reason)
             params["finish_reason"] = mapped
@@ -2098,6 +2340,59 @@ class Usage(SafeAttributeModel, CompletionUsage):
         cost: float | None = None,
         **params: object,
     ) -> None:
+        if (
+            type(self) is Usage
+            and not params
+            and not reasoning_tokens
+            and prompt_tokens_details is None
+            and (
+                completion_tokens_details is None
+                or type(completion_tokens_details) is CompletionTokensDetailsWrapper
+            )
+            and (server_tool_use is None or isinstance(server_tool_use, ServerToolUse))
+            and (
+                cost is None
+                or (
+                    isinstance(cost, (int, float))
+                    and not isinstance(cost, bool)
+                    and (not isinstance(cost, float) or math.isfinite(cost))
+                )
+            )
+            and (prompt_tokens is None or type(prompt_tokens) is int)
+            and (completion_tokens is None or type(completion_tokens) is int)
+            and (total_tokens is None or type(total_tokens) is int)
+        ):
+            cls: Final = type(self)
+            if not cls.__pydantic_complete__:
+                _ensure_model_built(cls)
+            values: dict[str, Any] = {
+                "completion_tokens": 0 if completion_tokens is None else completion_tokens,
+                "prompt_tokens": 0 if prompt_tokens is None else prompt_tokens,
+                "total_tokens": 0 if total_tokens is None else total_tokens,
+                "completion_tokens_details": completion_tokens_details,
+                "prompt_tokens_details": None,
+            }
+            fields_set: Final[set[str]] = set(_USAGE_BASE_FIELDS_SET)
+            if server_tool_use is not None:
+                values["server_tool_use"] = server_tool_use
+                fields_set.add("server_tool_use")
+            if cost is not None:
+                values["cost"] = cost
+                fields_set.add("cost")
+            object.__setattr__(self, "__dict__", values)
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
+            object.__setattr__(self, "__pydantic_extra__", {})
+            object.__setattr__(
+                self,
+                "__pydantic_private__",
+                {
+                    "_cache_creation_input_tokens": 0,
+                    "_cache_read_input_tokens": 0,
+                    "_dropped_non_finite_cost": False,
+                },
+            )
+            return
+
         # handle reasoning_tokens
         _completion_tokens_details: CompletionTokensDetailsWrapper | None = None
 
@@ -2239,6 +2534,8 @@ class StreamingChoices(OpenAIObject):
         enhancements: object
         logprobs: ChoiceLogprobs | JsonValue
 
+    __getattr__ = _model_getattr
+
     def __init__(
         self,
         finish_reason=None,
@@ -2250,24 +2547,89 @@ class StreamingChoices(OpenAIObject):
     ) -> None:
         # Fix Perplexity return both delta and message cause OpenWebUI repect text
         # https://github.com/BerriAI/litellm/issues/8455
-        params.pop("message", None)
-        super().__init__(**params)
-        set_extra_attribute(self, "finish_reason", map_finish_reason(finish_reason) if finish_reason else None)
-        set_extra_attribute(self, "index", index)
-        if delta is not None:
-            if isinstance(delta, Delta):
-                set_extra_attribute(self, "delta", delta)
-            elif isinstance(delta, dict):
-                set_extra_attribute(self, "delta", Delta(**delta))
+        if params:
+            params.pop("message", None)
+        if type(self) is not StreamingChoices:
+            super().__init__(**params)
+            set_extra_attribute(self, "finish_reason", map_finish_reason(finish_reason) if finish_reason else None)
+            set_extra_attribute(self, "index", index)
+            if delta is not None:
+                if isinstance(delta, Delta):
+                    set_extra_attribute(self, "delta", delta)
+                elif isinstance(delta, dict):
+                    set_extra_attribute(self, "delta", Delta(**delta))
+            else:
+                set_extra_attribute(self, "delta", Delta())
+            if enhancements is not None:
+                set_extra_attribute(self, "enhancements", enhancements)
+            if isinstance(logprobs, (dict, BaseModel)):
+                set_extra_attribute(self, "logprobs", CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs))
+            else:
+                set_extra_attribute(self, "logprobs", logprobs)
+            return
+        cls: Final = type(self)
+        if not cls.__pydantic_complete__:
+            _ensure_model_built(cls)
+        if finish_reason:
+            mapped_finish_reason: object = map_finish_reason(finish_reason)
         else:
-            set_extra_attribute(self, "delta", Delta())
-        if enhancements is not None:
-            set_extra_attribute(self, "enhancements", enhancements)
-
-        if isinstance(logprobs, (dict, BaseModel)):
-            set_extra_attribute(self, "logprobs", CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs))
+            mapped_finish_reason = None
+        delta_value: object = _ATTRIBUTE_MISSING
+        if delta is None:
+            delta_value = Delta()
+        elif isinstance(delta, Delta):
+            delta_value = delta
+        elif isinstance(delta, dict):
+            delta_value = Delta(**delta)
+        if logprobs is None:
+            logprobs_value: object = None
+        elif isinstance(logprobs, (dict, BaseModel)):
+            logprobs_value = CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs)
         else:
-            set_extra_attribute(self, "logprobs", logprobs)
+            logprobs_value = logprobs
+        if params:
+            extra: dict[str, object] = params
+            extra["finish_reason"] = mapped_finish_reason
+            extra["index"] = index
+            if delta_value is not _ATTRIBUTE_MISSING:
+                extra["delta"] = delta_value
+            if enhancements is not None:
+                extra["enhancements"] = enhancements
+            extra["logprobs"] = logprobs_value
+            fields_set: set[str] = set(extra)
+        elif delta_value is not _ATTRIBUTE_MISSING:
+            if enhancements is not None:
+                extra = {
+                    "finish_reason": mapped_finish_reason,
+                    "index": index,
+                    "delta": delta_value,
+                    "enhancements": enhancements,
+                    "logprobs": logprobs_value,
+                }
+                fields_set = {"finish_reason", "index", "delta", "enhancements", "logprobs"}
+            else:
+                extra = {
+                    "finish_reason": mapped_finish_reason,
+                    "index": index,
+                    "delta": delta_value,
+                    "logprobs": logprobs_value,
+                }
+                fields_set = {"finish_reason", "index", "delta", "logprobs"}
+        else:
+            extra = {
+                "finish_reason": mapped_finish_reason,
+                "index": index,
+            }
+            fields_set = {"finish_reason", "index"}
+            if enhancements is not None:
+                extra["enhancements"] = enhancements
+                fields_set.add("enhancements")
+            extra["logprobs"] = logprobs_value
+            fields_set.add("logprobs")
+        _OBJECT_SETATTR(self, "__dict__", {})
+        _OBJECT_SETATTR(self, "__pydantic_fields_set__", fields_set)
+        _OBJECT_SETATTR(self, "__pydantic_extra__", extra)
+        _OBJECT_SETATTR(self, "__pydantic_private__", None)
 
     def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
@@ -2298,6 +2660,8 @@ class StreamingChatCompletionChunk(OpenAIChatCompletionChunk):
 
 
 class ModelResponseBase(OpenAIObject):
+    __getattr__ = _model_getattr
+
     id: str
     """A unique identifier for the completion."""
 
@@ -2356,28 +2720,29 @@ class ModelResponseStream(ModelResponseBase):
         **kwargs,
     ) -> None:
         if choices is not None and isinstance(choices, list):
-            new_choices: Final = []
-            for choice in choices:
-                _new_choice = None
-                if isinstance(choice, StreamingChoices):
-                    _new_choice = choice
-                elif isinstance(choice, dict):
-                    _new_choice = StreamingChoices(**choice)
-                elif isinstance(choice, BaseModel):
-                    _new_choice = StreamingChoices(**choice.model_dump())
-                new_choices.append(_new_choice)
-            kwargs["choices"] = new_choices
+            if len(choices) == 1 and type(choices[0]) is StreamingChoices:
+                fast_choices: list[StreamingChoices] = [choices[0]]
+            elif len(choices) == 1 and isinstance(choices[0], dict):
+                fast_choices = [StreamingChoices(**choices[0])]
+            else:
+                new_choices: Final = []
+                for choice in choices:
+                    _new_choice = None
+                    if isinstance(choice, StreamingChoices):
+                        _new_choice = choice
+                    elif isinstance(choice, dict):
+                        _new_choice = StreamingChoices(**choice)
+                    elif isinstance(choice, BaseModel):
+                        _new_choice = StreamingChoices(**choice.model_dump())
+                    new_choices.append(_new_choice)
+                fast_choices = new_choices
         else:
-            kwargs["choices"] = [StreamingChoices()]
+            fast_choices = [StreamingChoices()]
 
         if id is None:
             id = generate_id()
-        else:
-            id = id
         if created is None:
             created = int(time.time())
-        else:
-            created = created
 
         usage_to_set = None
         if "usage" in kwargs and kwargs["usage"] is not None:
@@ -2391,11 +2756,89 @@ class ModelResponseStream(ModelResponseBase):
                 usage_to_set = Usage(**dump)
                 kwargs["usage"] = usage_to_set
 
+        model_value: Final = kwargs.get("model", None)
+        fingerprint_value: Final = kwargs.get("system_fingerprint", None)
+        if len(fast_choices) == 1:
+            choices_typed: Final = type(fast_choices[0]) is StreamingChoices
+        else:
+            choices_typed = all(type(choice) is StreamingChoices for choice in fast_choices)
+        if (
+            type(self) is ModelResponseStream
+            and choices_typed
+            and type(id) is str
+            and type(created) is int
+            and (model_value is None or type(model_value) is str)
+            and (fingerprint_value is None or type(fingerprint_value) is str)
+            and (
+                provider_specific_fields is None
+                or (
+                    type(provider_specific_fields) is dict
+                    and (not provider_specific_fields or all(isinstance(k, str) for k in provider_specific_fields))
+                )
+            )
+        ):
+            cls: Final = type(self)
+            if not cls.__pydantic_complete__:
+                _ensure_model_built(cls)
+            if len(kwargs) == 1 and "model" in kwargs:
+                fields_set: set[str] = {
+                    "id",
+                    "created",
+                    "object",
+                    "provider_specific_fields",
+                    "choices",
+                    "model",
+                }
+                extra: dict[str, Any] = {}
+            elif (
+                len(kwargs) == 3
+                and "model" in kwargs
+                and "object" in kwargs
+                and "system_fingerprint" in kwargs
+            ):
+                fields_set = {
+                    "id",
+                    "created",
+                    "object",
+                    "provider_specific_fields",
+                    "choices",
+                    "model",
+                    "system_fingerprint",
+                }
+                extra = {}
+            else:
+                fields_set = set(kwargs)
+                fields_set.update(("id", "created", "object", "provider_specific_fields", "choices"))
+                extra = {}
+                for key, value in kwargs.items():
+                    if key not in _MRS_DECLARED_FIELDS:
+                        extra[key] = value
+            values: dict[str, Any] = {
+                "id": id,
+                "created": created,
+                "model": model_value,
+                "object": "chat.completion.chunk",
+                "system_fingerprint": fingerprint_value,
+                "choices": fast_choices,
+                "provider_specific_fields": dict(provider_specific_fields) if provider_specific_fields is not None else None,
+            }
+            _OBJECT_SETATTR(self, "__dict__", values)
+            _OBJECT_SETATTR(self, "__pydantic_fields_set__", fields_set)
+            _OBJECT_SETATTR(self, "__pydantic_extra__", extra)
+            _OBJECT_SETATTR(
+                self,
+                "__pydantic_private__",
+                {"_hidden_params": {}, "_response_headers": None},
+            )
+            if usage_to_set is not None:
+                extra["usage"] = usage_to_set
+            return
+
+        kwargs["choices"] = fast_choices
         kwargs["id"] = id
         kwargs["created"] = created
         kwargs["object"] = "chat.completion.chunk"
         kwargs["provider_specific_fields"] = provider_specific_fields
-
         super().__init__(**kwargs)
 
         if usage_to_set is not None:
@@ -2457,19 +2900,24 @@ class ModelResponse(ModelResponseBase):
     ) -> None:
         object = "chat.completion"
         if choices is not None and isinstance(choices, list):
-            new_choices: Final = []
-            for choice in choices:
-                if isinstance(choice, Choices):
-                    _new_choice = choice
-                elif isinstance(choice, dict):
-                    _new_choice = Choices(**choice)
-                elif isinstance(choice, BaseModel):
-                    dump = choice.model_dump() if hasattr(choice, "model_dump") else choice.dict()
-                    _new_choice = Choices(**dump)
-                else:
-                    _new_choice = choice
-                new_choices.append(_new_choice)
-            choices = new_choices
+            if len(choices) == 1 and isinstance(choices[0], Choices):
+                choices = [choices[0]]
+            elif len(choices) == 1 and isinstance(choices[0], dict):
+                choices = [Choices(**choices[0])]
+            else:
+                new_choices: Final = []
+                for choice in choices:
+                    if isinstance(choice, Choices):
+                        _new_choice = choice
+                    elif isinstance(choice, dict):
+                        _new_choice = Choices(**choice)
+                    elif isinstance(choice, BaseModel):
+                        dump = choice.model_dump() if hasattr(choice, "model_dump") else choice.dict()
+                        _new_choice = Choices(**dump)
+                    else:
+                        _new_choice = choice
+                    new_choices.append(_new_choice)
+                choices = new_choices
         else:
             choices = [Choices()]
         if id is None:
@@ -2486,6 +2934,55 @@ class ModelResponse(ModelResponseBase):
                 usage = _normalize_model_response_usage(usage)
         elif stream is None or stream is False:
             usage = None  # avoid constructing throwaway Usage; set by convert_to_model_response_object
+
+        if (
+            type(self) is ModelResponse
+            and not hidden_params
+            and not _response_headers
+            and type(id) is str
+            and type(created) is int
+            and (model is None or type(model) is str)
+            and (
+                system_fingerprint is _UNSET_SYSTEM_FINGERPRINT
+                or system_fingerprint is None
+                or type(system_fingerprint) is str
+            )
+            and all(isinstance(choice, Choices) for choice in choices)
+        ):
+            cls: Final = type(self)
+            if not cls.__pydantic_complete__:
+                _ensure_model_built(cls)
+            system_fingerprint_value = (
+                None if system_fingerprint is _UNSET_SYSTEM_FINGERPRINT else system_fingerprint
+            )
+            values: dict[str, Any] = {
+                "id": id,
+                "created": created,
+                "model": model,
+                "object": "chat.completion",
+                "system_fingerprint": system_fingerprint_value,
+                "choices": choices,
+            }
+            fields_set: Final[set[str]] = set(_MODEL_RESPONSE_BASE_FIELDS_SET)
+            if system_fingerprint is not _UNSET_SYSTEM_FINGERPRINT:
+                fields_set.add("system_fingerprint")
+            extra: dict[str, Any] = {}
+            if usage is not None:
+                extra["usage"] = usage
+                fields_set.add("usage")
+            if params:
+                extra.update(params)
+                fields_set.update(params)
+            _OBJECT_SETATTR(self, "__dict__", values)
+            _OBJECT_SETATTR(self, "__pydantic_fields_set__", fields_set)
+            _OBJECT_SETATTR(self, "__pydantic_extra__", extra)
+            _OBJECT_SETATTR(
+                self,
+                "__pydantic_private__",
+                {"_hidden_params": {}, "_response_headers": None},
+            )
+            return
+
         if hidden_params:
             self._hidden_params = hidden_params
 

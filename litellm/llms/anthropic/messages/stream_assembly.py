@@ -1,6 +1,6 @@
 import codecs
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType
@@ -33,6 +33,14 @@ from litellm.types.utils import (
 )
 
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _loads_object(payload: str | bytes | bytearray) -> Mapping[str, object] | None:
+    try:
+        value = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def split_sse_chunk_into_events(chunk: str | bytes) -> list[str]:
@@ -178,7 +186,7 @@ def collapse_pure_text_chunks(
         json_str = ev[idx + len("data:") :].strip()
         if not json_str.startswith("{"):
             continue
-        data = loads_json_object(json_str)
+        data = _loads_object(json_str)
         if data is None:
             return None
 
@@ -301,7 +309,7 @@ def _sse_data_payload(event_str: str) -> str | None:
 def extract_sse_data(event_str: str) -> dict | None:
     """Parse the JSON object from the ``data:`` line of an Anthropic SSE event."""
     payload: Final = _sse_data_payload(event_str)
-    decoded: Final = None if payload is None else loads_json_object(payload)
+    decoded: Final = None if payload is None else _loads_object(payload)
     return decoded if isinstance(decoded, dict) else None
 
 
@@ -469,6 +477,9 @@ _JSON_ESCAPED_LINE_BREAKS: Final = MappingProxyType(
 
 
 def _sse_frames(sse_stream: str) -> Sequence[str]:
+    if "\r" not in sse_stream:
+        body = sse_stream[:-1] if sse_stream.endswith("\n") else sse_stream
+        return body.split("\n\n")
     return "\n".join(split_sse_lines(sse_stream)).split("\n\n")
 
 
@@ -522,16 +533,23 @@ def _client_frame(frame: str) -> tuple[str, str] | None:
     return names[-1] if names else "", "\n".join(data_lines)
 
 
+def _iter_client_frames(frames: Sequence[str]) -> Iterator[tuple[str, str]]:
+    for frame in frames:
+        client_frame = _client_frame(frame)
+        if client_frame is not None:
+            yield client_frame
+
+
 def _client_frames(frames: Sequence[str]) -> tuple[tuple[str, str], ...]:
     """The ``event`` name and joined ``data`` of every frame a client dispatches, which is every frame with data."""
-    return tuple(client_frame for frame in frames if (client_frame := _client_frame(frame)) is not None)
+    return tuple(_iter_client_frames(frames))
 
 
 _NamedData: TypeAlias = tuple[str, Mapping[str, object] | None]
 
 
 def _named_data(client_frames: Sequence[tuple[str, str]]) -> tuple[_NamedData, ...]:
-    return tuple((name, loads_json_object(data)) for name, data in client_frames)
+    return tuple((name, _loads_object(data)) for name, data in client_frames)
 
 
 def _client_event(name: str, data: Mapping[str, object] | None) -> Mapping[str, object] | None:
@@ -571,7 +589,7 @@ def _is_one_line(text: str) -> bool:
 
 def _stream_item(name: str, data: str) -> _StreamItem | None:
     """The frame's event, else the frame itself when no client applies it, like an unknown event or ``[DONE]``."""
-    event: Final = _client_event(name, loads_json_object(data))
+    event: Final = _client_event(name, _loads_object(data))
     if event is not None:
         return event
     if name in _ANTHROPIC_EVENT_TYPES or not _is_one_line(name + data):
@@ -629,7 +647,12 @@ def is_anthropic_sse_stream(all_chunks: Sequence[object]) -> bool:
     sse_stream: Final = _joined_sse_stream(all_chunks)
     if sse_stream is None:
         return False
-    return any(_is_anthropic_event_type(event.get("type")) for event in _parsed_sse_events(sse_stream))
+    frames: Final = _sse_frames(sse_stream.removeprefix(_BYTE_ORDER_MARK))
+    for name, data in _iter_client_frames(frames):
+        event: Final = _client_event(name, _loads_object(data))
+        if event is not None and _is_anthropic_event_type(event.get("type")):
+            return True
+    return False
 
 
 def _is_json_no_reader_can_take(payload: str) -> bool:
@@ -654,7 +677,15 @@ def has_unreadable_json_event(all_chunks: Sequence[object]) -> bool:
 
 
 def _has_undecodable_object(client_frames: Sequence[tuple[str, str]]) -> bool:
-    return any(is_undecodable_json_object(data) for _, data in client_frames)
+    for _, data in client_frames:
+        # A frame shorter than 640 bytes cannot hold a 640-digit int run, and
+        # one under 100 open brackets/braces cannot hit the recursion limit.
+        if len(data) >= 640 or (
+            data.lstrip().startswith("{") and data.count("{") + data.count("[") >= 100
+        ):
+            if is_undecodable_json_object(data):
+                return True
+    return False
 
 
 def anthropic_sse_event_type(event: str) -> object:
@@ -688,7 +719,7 @@ def _error_events(sse_stream: str) -> tuple[str, ...]:
 def _plain_error_event(event: str) -> str:
     payload: Final = _sse_data_payload(event) or ""
     one_line: Final = (
-        payload.translate(_JSON_ESCAPED_LINE_BREAKS) if loads_json_object(payload) is not None else payload
+        payload.translate(_JSON_ESCAPED_LINE_BREAKS) if _loads_object(payload) is not None else payload
     )
     return "\n".join(("event: error", *(f"data: {line}" for line in one_line.splitlines()[:1])))
 
@@ -933,8 +964,9 @@ def _block_order_key(starts: Sequence[int], position: int, item: _StreamItem) ->
 
 def _in_block_order(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
-    ordered: Final = sorted(enumerate(items), key=lambda positioned: _block_order_key(starts, *positioned))
-    return tuple(item for _, item in ordered)
+    keyed: Final = [(_block_order_key(starts, position, item), position) for position, item in enumerate(items)]
+    keyed.sort()
+    return tuple(items[position] for _, position in keyed)
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:

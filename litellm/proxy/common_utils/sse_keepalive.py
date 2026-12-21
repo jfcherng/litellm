@@ -60,28 +60,83 @@ def wrap_sse_stream_with_keepalive_pings(
     return _keepalive_ping_stream(stream=stream, ping_interval_seconds=interval, ping_chunk=ping_chunk)
 
 
+_KEEPALIVE_PING_MARKER: Final[object] = object()
+_KEEPALIVE_STREAM_END: Final[object] = object()
+_KEEPALIVE_QUEUED_CHUNKS: Final = 4
+
+
 async def _keepalive_ping_stream(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float,
     ping_chunk: str,
 ) -> AsyncGenerator[str, None]:
-    pending = asyncio.ensure_future(stream.__anext__())
-    try:
-        while True:
-            await asyncio.wait({pending}, timeout=ping_interval_seconds)
-            if not pending.done():
-                yield ping_chunk
-                continue
+    """Yield the stream's chunks, writing ``ping_chunk`` during idle gaps.
+
+    A single producer task drains the stream into a small bounded queue instead of spawning a task
+    and ``asyncio.wait`` on every chunk; a loop timer marks an idle wait, tagged with the wait's
+    generation so a timeout racing a chunk delivery can never emit a stale ping.
+    """
+    loop: Final = asyncio.get_running_loop()
+    queue: asyncio.Queue[object] = asyncio.Queue(maxsize=_KEEPALIVE_QUEUED_CHUNKS)
+
+    async def _produce() -> None:
+        try:
+            async for item in stream:
+                await queue.put(item)
+        except asyncio.CancelledError as exc:
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling():
+                raise
+            with contextlib.suppress(BaseException):
+                await queue.put(exc)
+        except BaseException as exc:  # noqa: BLE001  # re-raised to the consumer below
+            with contextlib.suppress(BaseException):
+                await queue.put(exc)
+        else:
             try:
-                yield pending.result()
-            except StopAsyncIteration:
+                await queue.put(_KEEPALIVE_STREAM_END)
+            except asyncio.CancelledError:
+                raise
+
+    producer: Final = loop.create_task(_produce())
+    timer: asyncio.TimerHandle | None = None
+    try:
+        generation = 0
+        while True:
+            generation += 1
+            wait_generation: Final = generation
+
+            def _on_timeout(gen: int = wait_generation) -> None:
+                if not queue.empty():
+                    return
+                try:
+                    queue.put_nowait((_KEEPALIVE_PING_MARKER, gen))
+                except asyncio.QueueFull:
+                    pass
+
+            timer = loop.call_later(ping_interval_seconds, _on_timeout)
+            try:
+                item = await queue.get()
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                    timer = None
+            if type(item) is tuple and len(item) == 2 and item[0] is _KEEPALIVE_PING_MARKER:
+                if item[1] == generation:
+                    yield ping_chunk
+                continue
+            if item is _KEEPALIVE_STREAM_END:
                 return
-            pending = asyncio.ensure_future(stream.__anext__())
+            if isinstance(item, BaseException):
+                raise item
+            yield item
     finally:
-        pending.cancel()
+        if timer is not None:
+            timer.cancel()
+        producer.cancel()
         with anyio.CancelScope(shield=True):
             with contextlib.suppress(BaseException):
-                await pending
+                await producer
             await stream.aclose()
 
 

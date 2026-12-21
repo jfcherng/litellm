@@ -53,6 +53,62 @@ def _optional_attr(source: object, name: str) -> object:
     return getattr(source, name, None)
 
 
+def _stream_choice_delta(choice: object) -> object:
+    if type(choice) is StreamingChoices:
+        extras = choice.__pydantic_extra__
+        if extras is not None:
+            delta = extras.get("delta")
+            if delta is not None:
+                return delta
+    return getattr(choice, "delta", None)
+
+
+def _stream_choice_field(choice: object, name: str, default: object = None) -> object:
+    if type(choice) is StreamingChoices:
+        extras = choice.__pydantic_extra__
+        if extras is not None:
+            return extras.get(name, default)
+    return getattr(choice, name, default)
+
+
+def _stream_delta_extra(delta: object, name: str) -> object:
+    if type(delta) is Delta:
+        extras = delta.__pydantic_extra__
+        if extras is not None:
+            return extras.get(name)
+        return None
+    return getattr(delta, name, None)
+
+
+def _stream_delta_field(delta: object, name: str) -> object:
+    if type(delta) is Delta:
+        return delta.__dict__.get(name)
+    return getattr(delta, name, None)
+
+
+def _stream_refusal_reply_text(delta: object) -> str | None:
+    """``refusal_reply_text`` reading a Delta's declared/extra fields directly when it is a plain Delta."""
+    if type(delta) is not Delta:
+        from litellm.llms.anthropic.messages.native.utils import refusal_reply_text
+
+        return refusal_reply_text(delta)
+    provider_specific_fields = delta.__dict__.get("provider_specific_fields")
+    extras = delta.__pydantic_extra__
+    refusal = extras.get("refusal") if extras is not None else None
+    has_attr_refusal = isinstance(refusal, str) and bool(refusal)
+    if provider_specific_fields is None:
+        return refusal if has_attr_refusal else None
+    if not isinstance(provider_specific_fields, Mapping):
+        from litellm.llms.anthropic.messages.native.utils import refusal_reply_text
+
+        return refusal_reply_text(delta)
+    if "stop_reason" in provider_specific_fields or "refusal" in provider_specific_fields:
+        from litellm.llms.anthropic.messages.native.utils import refusal_reply_text
+
+        return refusal_reply_text(delta)
+    return refusal if has_attr_refusal else None
+
+
 def _as_string_mapping(value: object) -> Mapping[str, object] | None:
     if isinstance(value, Mapping):
         return value
@@ -106,6 +162,19 @@ def _compaction_blocks(provider_specific_fields: object) -> tuple[Mapping[str, o
 
 _ANTHROPIC_TOOL_SCHEMA_KEYS: Final = frozenset(
     {"name", "type", "input_schema", "description", "cache_control", "strict"}
+)
+_MAPPED_TOOL_PARAMS: Final = frozenset(
+    {
+        "name",
+        "input_schema",
+        "description",
+        "custom",
+        "cache_control",
+        "strict",
+        "type",
+        "eager_input_streaming",
+        "defer_loading",
+    }
 )
 
 
@@ -222,6 +291,7 @@ from litellm.types.llms.anthropic import (
     MessageDelta,
     ServerToolUsage,
     StreamingContentBlockDeltaType,
+    TextBlock,
     UsageDelta,
     UsageIteration,
 )
@@ -253,7 +323,7 @@ from litellm.types.llms.openai import (
     ChatCompletionUserMessage,
     ToolMessageContentPart,
 )
-from litellm.types.utils import Choices, LlmProviders, ModelResponse, StreamingChoices, Usage
+from litellm.types.utils import Choices, Delta, LlmProviders, ModelResponse, StreamingChoices, Usage
 from litellm.utils import supports_mid_conversation_system
 
 from .streaming_iterator import AnthropicSSEStream, AnthropicStreamWrapper
@@ -264,6 +334,7 @@ if TYPE_CHECKING:
     from litellm.types.llms.anthropic import ContentBlockContentBlockDict
 
 ToolResultContent: TypeAlias = str | list[ToolMessageContentPart]
+_ANTHROPIC_HOSTED_TOOL_PREFIXES: Final = tuple(tool.value for tool in ANTHROPIC_HOSTED_TOOLS)
 
 
 class _CarriesUsage(Protocol):
@@ -348,6 +419,17 @@ def _streamed_thinking_blocks(delta: object) -> tuple[Mapping[str, object], ...]
 def _chat_tool_param(
     function_chunk: ChatCompletionToolParamFunctionChunk, tool: object, keeps_deferral: bool = False
 ) -> ChatCompletionToolParam:
+    if type(tool) is dict and "eager_input_streaming" not in tool:
+        nested_function: Final = tool.get("function")
+        if nested_function is None or (
+            type(nested_function) is dict and "eager_input_streaming" not in nested_function
+        ):
+            # No eager flag on the tool (top level or function): the strict model
+            # validation in eager_input_streaming_flag would yield None.
+            tool_param: ChatCompletionToolParam = ChatCompletionToolParam(type="function", function=function_chunk)
+            if keeps_deferral and is_deferred(tool):
+                return {**tool_param, "defer_loading": True}
+            return tool_param
     eager_input_streaming: Final = eager_input_streaming_flag(tool)
     tool_param: Final = (
         ChatCompletionToolParam(type="function", function=function_chunk)
@@ -979,22 +1061,12 @@ class LiteLLMAnthropicMessagesAdapter:
         # merged into the OpenAI function `parameters` schema below, or it
         # overwrites the real parameters.type ("object") and the provider
         # rejects the request. See #30557.
-        mapped_tool_params: Final = [
-            "name",
-            "input_schema",
-            "description",
-            "custom",
-            "cache_control",
-            "strict",
-            "type",
-            "eager_input_streaming",
-            "defer_loading",
-        ]
+        mapped_tool_params: Final = _MAPPED_TOOL_PARAMS
 
         for idx, tool in enumerate(json_copy_or_original(tool) for tool in tools):
             # Check if this is an Anthropic-native tool that should be kept as-is
             tool_type = tool.get("type", "")
-            if any(tool_type.startswith(t.value) for t in ANTHROPIC_HOSTED_TOOLS):
+            if tool_type and tool_type.startswith(_ANTHROPIC_HOSTED_TOOL_PREFIXES):
                 # Keep Anthropic-native tools in their original format
                 new_tools.append(tool)
                 continue
@@ -1004,10 +1076,10 @@ class LiteLLMAnthropicMessagesAdapter:
                 continue
 
             raw_name = tool.get("name")
-            if raw_name is None or (isinstance(raw_name, str) and not str(raw_name).strip()):
+            if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
                 original_name = f"litellm_unnamed_tool_{idx}"
             else:
-                original_name = str(raw_name)
+                original_name = raw_name if type(raw_name) is str else str(raw_name)
             truncated_name = truncate_tool_name(original_name)
 
             # Store mapping if name was truncated
@@ -1455,16 +1527,17 @@ class LiteLLMAnthropicMessagesAdapter:
             drop_params=drop_params,
             report_drops=report_reasoning_drops,
         )
-        unset_effort: Final = partial(
-            supported_effort_or,
-            (
-                unset_reasoning_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
-                if default_effort is None
-                else None
-            ),
-            default_effort,
-            param="reasoning_effort",
-        )
+
+        def unset_effort() -> str | None:
+            return supported_effort_or(
+                (
+                    unset_reasoning_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+                    if default_effort is None
+                    else None
+                ),
+                default_effort,
+                param="reasoning_effort",
+            )
         thinking_effort: Final = (
             self.translate_anthropic_thinking_to_reasoning_effort(
                 cast(AnthropicThinkingParam, thinking),
@@ -1492,6 +1565,8 @@ class LiteLLMAnthropicMessagesAdapter:
                 param="output_config.effort",
             )
             if translate_bare_output_effort
+            and isinstance(output_effort, str)
+            and output_effort
             and self._target_declares_reasoning_effort(
                 local_model_name(model, custom_llm_provider),
                 custom_llm_provider,
@@ -2040,17 +2115,14 @@ class LiteLLMAnthropicMessagesAdapter:
         Literal["text", "tool_use", "thinking", "redacted_thinking"],
         "ContentBlockContentBlockDict",
     ]:
-        from litellm.types.llms.anthropic import TextBlock
-
         for choice in choices:
-            if (
-                choice.delta.tool_calls is not None
-                and len(choice.delta.tool_calls) > 0
-                and choice.delta.tool_calls[0].function is not None
-            ):
-                raw_id = choice.delta.tool_calls[0].id or str(uuid.uuid4())
-                tool_name = choice.delta.tool_calls[0].function.name or ""
-                thought_sig = self._streamed_tool_call_signature(raw_id, choice.delta.tool_calls[0])
+            delta = _stream_choice_delta(choice)
+            tool_calls = _stream_delta_extra(delta, "tool_calls")
+            if tool_calls is not None and len(tool_calls) > 0 and tool_calls[0].function is not None:
+                tool_call = tool_calls[0]
+                raw_id = tool_call.id or str(uuid.uuid4())
+                tool_name = tool_call.function.name or ""
+                thought_sig = self._streamed_tool_call_signature(raw_id, tool_call)
                 tool_block: dict[str, object] = {
                     "type": "tool_use",
                     "id": _tool_use_id(raw_id),
@@ -2062,35 +2134,38 @@ class LiteLLMAnthropicMessagesAdapter:
                         "signature": thought_sig,
                     }
                 return "tool_use", cast("ContentBlockContentBlockDict", tool_block)
-            elif (choice.delta.content is not None and len(choice.delta.content) > 0) or refusal_reply_text(
-                choice.delta
-            ) is not None:
+            content = _stream_delta_extra(delta, "content")
+            if (content is not None and len(content) > 0) or _stream_refusal_reply_text(delta) is not None:
                 return "text", TextBlock(type="text", text="")
-            elif isinstance(choice, StreamingChoices) and (thinking_blocks := _streamed_thinking_blocks(choice.delta)):
-                thinking_block = thinking_blocks[0]
-                if thinking_block["type"] == "redacted_thinking":
-                    redacted_data = thinking_block.get("data")
-                    return "redacted_thinking", ChatCompletionRedactedThinkingBlock(
-                        type="redacted_thinking",
-                        data=redacted_data if isinstance(redacted_data, str) else "",
-                    )
-                if thinking_block["type"] == "thinking":
-                    thinking = thinking_block.get("thinking") or ""
-                    signature = thinking_block.get("signature") or ""
+            if isinstance(choice, StreamingChoices):
+                thinking_blocks = (
+                    _streamed_thinking_blocks(delta) if _stream_delta_field(delta, "thinking_blocks") else ()
+                )
+                if thinking_blocks:
+                    thinking_block = thinking_blocks[0]
+                    if thinking_block["type"] == "redacted_thinking":
+                        redacted_data = thinking_block.get("data")
+                        return "redacted_thinking", ChatCompletionRedactedThinkingBlock(
+                            type="redacted_thinking",
+                            data=redacted_data if isinstance(redacted_data, str) else "",
+                        )
+                    if thinking_block["type"] == "thinking":
+                        thinking = thinking_block.get("thinking") or ""
+                        signature = thinking_block.get("signature") or ""
 
-                    assert isinstance(thinking, str)
-                    assert isinstance(signature, str)
+                        assert isinstance(thinking, str)
+                        assert isinstance(signature, str)
 
-                    return "thinking", ChatCompletionThinkingBlock(
-                        type="thinking", thinking=thinking if signature else "", signature=signature
-                    )
-            # OpenAI-compatible reasoning backends (e.g. vLLM/SGLang reasoning
-            # parsers) populate ``reasoning_content`` without ``thinking_blocks``.
-            # ``Delta`` deletes the ``thinking_blocks`` attribute when unset, so the
-            # branch above is skipped entirely; open a ``thinking`` block here so the
-            # matching ``thinking_delta`` stream is not emitted into a text block.
-            elif isinstance(choice, StreamingChoices) and getattr(choice.delta, "reasoning_content", None):
-                return "thinking", ChatCompletionThinkingBlock(type="thinking", thinking="", signature="")
+                        return "thinking", ChatCompletionThinkingBlock(
+                            type="thinking", thinking=thinking if signature else "", signature=signature
+                        )
+                # OpenAI-compatible reasoning backends (e.g. vLLM/SGLang reasoning
+                # parsers) populate ``reasoning_content`` without ``thinking_blocks``.
+                # ``Delta`` deletes the ``thinking_blocks`` attribute when unset, so the
+                # branch above is skipped entirely; open a ``thinking`` block here so the
+                # matching ``thinking_delta`` stream is not emitted into a text block.
+                elif _stream_delta_field(delta, "reasoning_content"):
+                    return "thinking", ChatCompletionThinkingBlock(type="thinking", thinking="", signature="")
 
         return "text", TextBlock(type="text", text="")
 
@@ -2109,14 +2184,18 @@ class LiteLLMAnthropicMessagesAdapter:
         reasoning_signature: str = ""
         partial_json: str | None = None
         for choice in choices:
-            if choice.delta.content is not None and len(choice.delta.content) > 0:
-                text += choice.delta.content
-            if choice.delta.tool_calls:
+            delta = _stream_choice_delta(choice)
+            content = _stream_delta_extra(delta, "content")
+            if content is not None and len(content) > 0:
+                text += content
+            tool_calls = _stream_delta_extra(delta, "tool_calls")
+            if tool_calls:
                 partial_json = ""
-                for tool in choice.delta.tool_calls:
+                for tool in tool_calls:
                     if tool.function is not None and tool.function.arguments is not None:
                         partial_json = (partial_json or "") + tool.function.arguments
-            elif isinstance(choice, StreamingChoices) and (thinking_blocks := _streamed_thinking_blocks(choice.delta)):
+            elif isinstance(choice, StreamingChoices) and _stream_delta_field(delta, "thinking_blocks"):
+                thinking_blocks = _streamed_thinking_blocks(delta)
                 for thinking_block in thinking_blocks:
                     if thinking_block["type"] == "thinking":
                         thinking = thinking_block.get("thinking") or ""
@@ -2129,9 +2208,10 @@ class LiteLLMAnthropicMessagesAdapter:
                         reasoning_signature += signature
             # Handle reasoning_content when thinking_blocks is not present
             # This handles providers like OpenRouter that return reasoning_content
-            elif isinstance(choice, StreamingChoices) and hasattr(choice.delta, "reasoning_content"):
-                if choice.delta.reasoning_content is not None:
-                    reasoning_content += choice.delta.reasoning_content
+            elif isinstance(choice, StreamingChoices):
+                reasoning_content_value = _stream_delta_field(delta, "reasoning_content")
+                if reasoning_content_value is not None:
+                    reasoning_content += reasoning_content_value
 
         if partial_json is not None:
             return "input_json_delta", ContentJsonBlockDelta(type="input_json_delta", partial_json=partial_json)
@@ -2143,7 +2223,9 @@ class LiteLLMAnthropicMessagesAdapter:
             return "thinking_delta", ContentThinkingBlockDelta(type="thinking_delta", thinking=reasoning_content)
         else:
             refusal_text: Final = "".join(
-                refusal for choice in choices if (refusal := refusal_reply_text(choice.delta)) is not None
+                refusal
+                for choice in choices
+                if (refusal := _stream_refusal_reply_text(_stream_choice_delta(choice))) is not None
             )
             return "text_delta", ContentTextBlockDelta(type="text_delta", text=text + refusal_text)
 
@@ -2154,9 +2236,12 @@ class LiteLLMAnthropicMessagesAdapter:
         applied_edits: list[AppliedEdit] | None = None,
     ) -> ContentBlockDelta | MessageBlockDelta:
         ## base case - final chunk w/ finish reason
-        if response.choices[0].finish_reason is not None:
+        choices = response.choices
+        first_choice = choices[0]
+        finish_reason = _stream_choice_field(first_choice, "finish_reason")
+        if finish_reason is not None:
             delta: Final = MessageDelta(
-                stop_reason=self._translate_openai_finish_reason_to_anthropic(response.choices[0].finish_reason),
+                stop_reason=self._translate_openai_finish_reason_to_anthropic(finish_reason),
             )
             if getattr(response, "usage", None) is not None:
                 litellm_usage_chunk: Usage | None = response.usage
@@ -2179,10 +2264,29 @@ class LiteLLMAnthropicMessagesAdapter:
             if applied_edits:
                 message_block["context_management"] = ContextManagementResponse(applied_edits=list(applied_edits))
             return message_block
+        if len(choices) == 1 and type(first_choice) is StreamingChoices:
+            delta = _stream_choice_delta(first_choice)
+            if type(delta) is Delta:
+                delta_extra = delta.__pydantic_extra__
+                delta_dict = delta.__dict__
+                content = delta_extra.get("content") if delta_extra is not None else None
+                if (
+                    isinstance(content, str)
+                    and content
+                    and not (delta_extra.get("tool_calls") if delta_extra is not None else None)
+                    and delta_dict.get("reasoning_content") is None
+                    and delta_dict.get("thinking_blocks") is None
+                    and _stream_refusal_reply_text(delta) is None
+                ):
+                    return ContentBlockDelta(
+                        type="content_block_delta",
+                        index=current_content_block_index,
+                        delta=ContentTextBlockDelta(type="text_delta", text=content),
+                    )
         (
             type_of_content,
             content_block_delta,
-        ) = self._translate_streaming_openai_chunk_to_anthropic(choices=response.choices)
+        ) = self._translate_streaming_openai_chunk_to_anthropic(choices=choices)
         return ContentBlockDelta(
             type="content_block_delta",
             index=current_content_block_index,

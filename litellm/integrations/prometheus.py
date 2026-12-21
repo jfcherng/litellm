@@ -83,6 +83,7 @@ from litellm.router_api import deployment_metadata
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.prometheus import *
 from litellm.types.integrations.prometheus import (
+    replace_label_values,
     sanitize_prometheus_label_name,
     sanitize_prometheus_label_value,
     validate_prometheus_deployment_and_latency_caller_identity,
@@ -339,10 +340,32 @@ def _logged_payload_or_none(value: object) -> StandardLoggingPayload | None:
 
 
 def _logged_fields(value: object) -> Mapping[str, object]:
+    if type(value) is dict:
+        for key in value:
+            if type(key) is not str:
+                break
+        else:
+            return value
     try:
         return _LOGGED_FIELDS.validate_python(value)
     except ValidationError:
         return _NO_LOGGED_FIELDS
+
+
+def _request_mapping(value: object) -> Mapping[str, object]:
+    if type(value) is dict:
+        for key in value:
+            if type(key) is not str:
+                break
+        else:
+            return value
+    return _REQUEST_METADATA_ADAPTER.validate_python(value)
+
+
+def _additional_headers_mapping(value: object) -> Mapping[object, object]:
+    if type(value) is dict:
+        return value
+    return _ADDITIONAL_HEADERS.validate_python(value)
 
 
 def _response_cost_of(logged: Mapping[str, object]) -> float:
@@ -736,6 +759,7 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
+            self._v3_rate_limit_series: set[tuple[object, tuple[object, ...]]] = set()
             _multiproc_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
             self._series_cap_tracker = (
                 BoundedPrometheusSeriesTracker()
@@ -1934,8 +1958,10 @@ class PrometheusLogger(CustomLogger):
         output_tokens: Final = standard_logging_payload["completion_tokens"]
         tokens_used: Final = standard_logging_payload["total_tokens"]
         response_cost: Final = standard_logging_payload["response_cost"]
-        combined_metadata: Final = _get_combined_custom_metadata_from_standard_logging_payload(
-            standard_logging_payload=standard_logging_payload
+        combined_metadata: Final = (
+            _get_combined_custom_metadata_from_standard_logging_payload(standard_logging_payload=standard_logging_payload)
+            if litellm.custom_prometheus_metadata_labels
+            else {}
         )
         _tags: Final = standard_logging_payload["request_tags"]
 
@@ -1966,7 +1992,11 @@ class PrometheusLogger(CustomLogger):
             api_provider=standard_logging_payload["custom_llm_provider"],
             exception_status=None,
             exception_class=None,
-            custom_metadata_labels=get_custom_labels_from_metadata(metadata=combined_metadata),
+            custom_metadata_labels=(
+                get_custom_labels_from_metadata(metadata=combined_metadata)
+                if litellm.custom_prometheus_metadata_labels
+                else {}
+            ),
             route=standard_logging_payload["metadata"].get("user_api_key_request_route"),
             client_ip=standard_logging_payload["metadata"].get("requester_ip_address"),
             user_agent=standard_logging_payload["metadata"].get("user_agent"),
@@ -1980,14 +2010,17 @@ class PrometheusLogger(CustomLogger):
             user_api_key = hash_token(user_api_key)
 
         label_context: Final = PrometheusLabelFactoryContext(enum_values)  # amortized per request.
-        gauge_enum_values: Final = replace(
-            enum_values,
-            custom_metadata_labels=get_custom_labels_from_metadata(
-                metadata=_get_combined_custom_metadata_from_standard_logging_payload(
-                    standard_logging_payload=standard_logging_payload, include_router_record=False
-                )
-            ),
-        )
+        if litellm.custom_prometheus_metadata_labels:
+            gauge_enum_values: Final = replace_label_values(
+                enum_values,
+                custom_metadata_labels=get_custom_labels_from_metadata(
+                    metadata=_get_combined_custom_metadata_from_standard_logging_payload(
+                        standard_logging_payload=standard_logging_payload, include_router_record=False
+                    )
+                ),
+            )
+        else:
+            gauge_enum_values: Final = replace_label_values(enum_values)
         gauge_label_context: Final = PrometheusLabelFactoryContext(gauge_enum_values)
         model: Final = enum_values.model
 
@@ -2120,24 +2153,27 @@ class PrometheusLogger(CustomLogger):
         # (both streaming and non-streaming) in this single location to prevent
         # double-counting that occurs when async_post_call_success_hook also increments
         request_metadata: Final = {
-            **_REQUEST_METADATA_ADAPTER.validate_python(get_litellm_metadata_from_kwargs(kwargs)),
-            **_REQUEST_METADATA_ADAPTER.validate_python(_metadata),
+            **_request_mapping(get_litellm_metadata_from_kwargs(kwargs)),
+            **_request_mapping(_metadata),
         }
         original_model_group: Final = request_metadata.get("original_model_group")
-        request_enum_values: Final = replace(
-            enum_values,
-            requested_model=(
-                original_model_group
-                if isinstance(original_model_group, str) and original_model_group
-                else standard_logging_payload["model_group"]
-            ),
+        requested_model: Final = (
+            original_model_group
+            if isinstance(original_model_group, str) and original_model_group
+            else standard_logging_payload["model_group"]
         )
+        if requested_model == enum_values.requested_model:
+            request_enum_values: Final = enum_values
+            request_label_context: Final = label_context or PrometheusLabelFactoryContext(enum_values)
+        else:
+            request_enum_values = replace_label_values(enum_values, requested_model=requested_model)
+            request_label_context = PrometheusLabelFactoryContext(request_enum_values)
         PrometheusLogger._inc_labeled_counter(
             self,
             self.litellm_proxy_total_requests_metric,
             "litellm_proxy_total_requests_metric",
             request_enum_values,
-            label_context=PrometheusLabelFactoryContext(request_enum_values),
+            label_context=request_label_context,
         )
 
     def _increment_token_metrics(
@@ -2503,9 +2539,9 @@ class PrometheusLogger(CustomLogger):
         _user_max_budget: Final = _metadata.get("user_api_key_user_max_budget", None)
         _user_email: Final = _metadata.get("user_api_key_user_email", None)
         _org_alias: Final = _metadata.get("user_api_key_org_alias", None)
-        _carried_metadata: Final = _REQUEST_METADATA_ADAPTER.validate_python(_metadata)
+        _carried_metadata: Final = _request_mapping(_metadata)
         _committed_at_auth: Final = committed_budget_spend_of_row(
-            _carried_metadata, _REQUEST_METADATA_ADAPTER.validate_python(litellm_params)
+            _carried_metadata, _request_mapping(litellm_params)
         )
 
         # Bound the per-request budget-metric emission so that slow Redis/DB
@@ -2698,6 +2734,13 @@ class PrometheusLogger(CustomLogger):
         enum_values: UserAPIKeyLabelValues,
     ) -> None:
         """Export v3 rate-limit limits and window usage from mirrored logging headers."""
+        if not self._v3_rate_limit_series:
+            hidden_params: Final = standard_logging_payload.get("hidden_params")
+            additional_headers: Final = hidden_params.get("additional_headers") if hidden_params is not None else None
+            if not isinstance(additional_headers, Mapping) or not any(
+                isinstance(key, str) and key.startswith("x-ratelimit-") for key in additional_headers
+            ):
+                return
         descriptor_gauges: Final[
             tuple[
                 tuple[
@@ -2782,6 +2825,12 @@ class PrometheusLogger(CustomLogger):
                 self.litellm_project_model_rate_limit_used_metric,
             ),
         )
+        base_context = PrometheusLabelFactoryContext(enum_values)
+        label_cache: dict[str, dict[str, str | None]] = {}
+        custom_overrides_rate_limit_type = bool(enum_values.tags) or any(
+            sanitize_prometheus_label_name(key) == UserAPIKeyLabelNames.RATE_LIMIT_TYPE.value
+            for key in (enum_values.custom_metadata_labels or {})
+        )
         for (
             descriptor_key,
             header_rate_limit_type,
@@ -2790,6 +2839,16 @@ class PrometheusLogger(CustomLogger):
             allowed_gauge,
             used_gauge,
         ) in descriptor_gauges:
+            prebuilt_labels: dict[str, str | None] | None = None
+            if not custom_overrides_rate_limit_type:
+                labelnames = self.get_labels_for_metric(metric_name)
+                base_labels = label_cache.get(metric_name)
+                if base_labels is None:
+                    base_labels = _prometheus_labels_from_context(labelnames, base_context)
+                    label_cache[metric_name] = base_labels
+                prebuilt_labels = dict(base_labels)
+                if UserAPIKeyLabelNames.RATE_LIMIT_TYPE.value in prebuilt_labels:
+                    prebuilt_labels[UserAPIKeyLabelNames.RATE_LIMIT_TYPE.value] = rate_limit_type
             self._set_rate_limit_allowed_and_used_gauges(
                 standard_logging_payload=standard_logging_payload,
                 enum_values=enum_values,
@@ -2799,6 +2858,7 @@ class PrometheusLogger(CustomLogger):
                 allowed_gauge=allowed_gauge,
                 used_gauge=used_gauge,
                 rate_limit_type=rate_limit_type,
+                prebuilt_labels=prebuilt_labels,
             )
 
     def _set_rate_limit_allowed_and_used_gauges(
@@ -2817,29 +2877,45 @@ class PrometheusLogger(CustomLogger):
         allowed_gauge: Gauge,
         used_gauge: Gauge,
         rate_limit_type: Literal["requests", "tokens", "input_tokens", "output_tokens"],
+        prebuilt_labels: dict[str, str | None] | None = None,
     ) -> None:
-        limit: Final = self._get_int_from_v3_rate_limit_headers(
-            standard_logging_payload=standard_logging_payload,
-            header_name=f"x-ratelimit-{descriptor_key}-limit-{header_rate_limit_type}",
-        )
-        remaining: Final = self._get_int_from_v3_rate_limit_headers(
-            standard_logging_payload=standard_logging_payload,
-            header_name=f"x-ratelimit-{descriptor_key}-remaining-{header_rate_limit_type}",
-        )
-        labelled_values: Final = replace(enum_values, rate_limit_type=rate_limit_type)
+        hidden_params: Final = standard_logging_payload.get("hidden_params")
+        additional_headers: Final = hidden_params.get("additional_headers") if hidden_params is not None else None
+        limit: int | None = None
+        remaining: int | None = None
+        if isinstance(additional_headers, Mapping):
+            raw_limit = additional_headers.get(
+                f"x-ratelimit-{descriptor_key}-limit-{header_rate_limit_type}"
+            )
+            if not isinstance(raw_limit, bool) and isinstance(raw_limit, int):
+                limit = raw_limit
+            raw_remaining = additional_headers.get(
+                f"x-ratelimit-{descriptor_key}-remaining-{header_rate_limit_type}"
+            )
+            if not isinstance(raw_remaining, bool) and isinstance(raw_remaining, int):
+                remaining = raw_remaining
         labelnames: Final = self.get_labels_for_metric(metric_name)
-        labels: Final = prometheus_label_factory(
-            supported_enum_labels=labelnames,
-            enum_values=labelled_values,
-            label_context=PrometheusLabelFactoryContext(labelled_values),
-        )
+        if prebuilt_labels is not None:
+            labels: dict[str, str | None] = prebuilt_labels
+        else:
+            labelled_values: Final = replace_label_values(enum_values, rate_limit_type=rate_limit_type)
+            labels = prometheus_label_factory(
+                supported_enum_labels=labelnames,
+                enum_values=labelled_values,
+                label_context=PrometheusLabelFactoryContext(labelled_values),
+            )
+        label_values: Final = tuple(labels.get(label) for label in labelnames)
         if limit is None or remaining is None:
-            label_values: Final = tuple(labels.get(label) for label in labelnames)
-            self._bounded_prometheus_series_tracker.remove_series(allowed_gauge, label_values)
-            self._bounded_prometheus_series_tracker.remove_series(used_gauge, label_values)
+            for gauge in (allowed_gauge, used_gauge):
+                series_key: Final = (gauge, label_values)
+                if series_key in self._v3_rate_limit_series:
+                    self._v3_rate_limit_series.discard(series_key)
+                    self._bounded_prometheus_series_tracker.remove_series(gauge, label_values)
             return
         allowed_gauge.labels(**labels).set(limit)
         used_gauge.labels(**labels).set(limit - remaining)
+        self._v3_rate_limit_series.add((allowed_gauge, label_values))
+        self._v3_rate_limit_series.add((used_gauge, label_values))
 
     def _set_virtual_key_rate_limit_metrics(
         self,
@@ -2880,10 +2956,14 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=user_api_key_alias,
             model=model_group,
             model_id=model_id,
-            custom_metadata_labels=get_custom_labels_from_metadata(
-                metadata=_get_combined_custom_metadata_from_standard_logging_payload(
-                    standard_logging_payload=kwargs.get("standard_logging_object"), include_router_record=False
+            custom_metadata_labels=(
+                get_custom_labels_from_metadata(
+                    metadata=_get_combined_custom_metadata_from_standard_logging_payload(
+                        standard_logging_payload=kwargs.get("standard_logging_object"), include_router_record=False
+                    )
                 )
+                if litellm.custom_prometheus_metadata_labels
+                else {}
             ),
         )
         label_context: Final = PrometheusLabelFactoryContext(enum_values)
@@ -2946,7 +3026,7 @@ class PrometheusLogger(CustomLogger):
         input_sequence_length: str | None = None,
     ):
         latency_enum_values: Final = (
-            replace(enum_values, input_sequence_length=input_sequence_length)
+            replace_label_values(enum_values, input_sequence_length=input_sequence_length)
             if input_sequence_length is not None
             else enum_values
         )
@@ -3113,16 +3193,14 @@ class PrometheusLogger(CustomLogger):
                 label_context=PrometheusLabelFactoryContext(enum_values),
             )
             self.set_llm_deployment_failure_metrics(kwargs)
-            failure_metadata: Final = _REQUEST_METADATA_ADAPTER.validate_python(
-                get_litellm_metadata_from_kwargs(kwargs)
-            )
+            failure_metadata: Final = _request_mapping(get_litellm_metadata_from_kwargs(kwargs))
             failure_org_alias: Final = failure_metadata.get("user_api_key_org_alias")
             failure_org: Final = OrgBudgetSnapshot.from_metadata(failure_metadata)
-            failure_cost: Final = _response_cost_of(_LOGGED_FIELDS.validate_python(standard_logging_payload))
+            failure_cost: Final = _response_cost_of(_logged_fields(standard_logging_payload))
             failure_committed: Final = await _committed_spend_without_own_charge(
                 counter_keys=_budgeted_org_counter(user_api_key_org_id, failure_org),
                 at_auth=committed_budget_spend_of_row(
-                    failure_metadata, _REQUEST_METADATA_ADAPTER.validate_python(litellm_params)
+                    failure_metadata, _request_mapping(litellm_params)
                 )
                 or CommittedBudgetSpend(),
                 response_cost=failure_cost,
@@ -3266,7 +3344,7 @@ class PrometheusLogger(CustomLogger):
         raised: Final = kwargs.get("exception") if exception is None and kwargs else exception
 
         if isinstance(raised, openai.APIError) and _is_deployment_failure(
-            raised, _LOGGED_FIELDS.validate_python(kwargs or {})
+            raised, _logged_fields(kwargs or {})
         ):
             return False
 
@@ -3479,7 +3557,7 @@ class PrometheusLogger(CustomLogger):
         billed_model: Final = logged.get("model")
         provider: Final = logged.get("custom_llm_provider")
         billed_group: Final = logged.get("model_group")
-        billed_values: Final = replace(
+        billed_values: Final = replace_label_values(
             enum_values,
             model=billed_model.removeprefix(f"{provider}/" if isinstance(provider, str) else "")
             if isinstance(billed_model, str)
@@ -3696,7 +3774,7 @@ class PrometheusLogger(CustomLogger):
                 label_model_id = model_id
                 label_api_base = api_base
                 label_api_provider = self._extract_deployment_api_provider(
-                    _LOGGED_FIELDS.validate_python(request_kwargs)
+                    _logged_fields(request_kwargs)
                 )
                 label_requested_model = model_group or litellm_model_name
                 label_model_group = model_group
@@ -3949,7 +4027,7 @@ class PrometheusLogger(CustomLogger):
                     model_group=enum_values.model_group,
                 )
 
-            additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(
+            additional_headers: Final = _additional_headers_mapping(
                 standard_logging_payload["hidden_params"]["additional_headers"] or {}
             )
             remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
@@ -3965,7 +4043,7 @@ class PrometheusLogger(CustomLogger):
                     litellm_overhead_time_ms / 1000
                 )  # set as seconds
 
-            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
+            llm_call_started_at: Final = _request_mapping(request_kwargs).get(
                 "api_call_start_time"
             )
             self._set_overhead_with_guardrails_metric(
@@ -3973,7 +4051,7 @@ class PrometheusLogger(CustomLogger):
                 enum_values=enum_values,
                 label_context=label_context,
                 overhead_starts_at_proxy_receive=isinstance(
-                    _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
+                    _request_mapping(_metadata).get("litellm_received_at"), datetime
                 ),
                 llm_call_started_at=(
                     llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
@@ -4894,6 +4972,15 @@ class PrometheusLogger(CustomLogger):
             return
 
         if user_api_team:
+            if carried is not None:
+                self._set_team_budget_metrics_values(
+                    team_id=user_api_team,
+                    team_alias=user_api_team_alias or "",
+                    max_budget=team_max_budget if team_max_budget is not None else carried.max_budget,
+                    spend=(team_spend or 0) + response_cost,
+                    budget_reset_at=carried.budget_reset_at,
+                )
+                return
             team_object: Final = await self._assemble_team_object(
                 team_id=user_api_team,
                 team_alias=user_api_team_alias or "",
@@ -4966,9 +5053,26 @@ class PrometheusLogger(CustomLogger):
         - Max Budget
         - Budget Reset At
         """
-        enum_values: Final = UserAPIKeyLabelValues(
-            team=team.team_id,
+        self._set_team_budget_metrics_values(
+            team_id=team.team_id,
             team_alias=team.team_alias or "",
+            max_budget=team.max_budget,
+            spend=team.spend,
+            budget_reset_at=team.budget_reset_at,
+        )
+
+    def _set_team_budget_metrics_values(
+        self,
+        *,
+        team_id: str,
+        team_alias: str,
+        max_budget: float | None,
+        spend: float | None,
+        budget_reset_at: datetime | None,
+    ):
+        enum_values: Final = UserAPIKeyLabelValues(
+            team=team_id,
+            team_alias=team_alias,
         )
 
         _labels = prometheus_label_factory(
@@ -4977,19 +5081,19 @@ class PrometheusLogger(CustomLogger):
         )
         self.litellm_remaining_team_budget_metric.labels(**_labels).set(
             self._safe_get_remaining_budget(
-                max_budget=team.max_budget,
-                spend=team.spend,
+                max_budget=max_budget,
+                spend=spend,
             )
         )
 
-        if team.max_budget is not None:
+        if max_budget is not None:
             _labels = prometheus_label_factory(
                 supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_team_max_budget_metric"),
                 enum_values=enum_values,
             )
-            self.litellm_team_max_budget_metric.labels(**_labels).set(team.max_budget)
+            self.litellm_team_max_budget_metric.labels(**_labels).set(max_budget)
 
-        if team.budget_reset_at is not None:
+        if budget_reset_at is not None:
             _labels = prometheus_label_factory(
                 supported_enum_labels=self.get_labels_for_metric(
                     metric_name="litellm_team_budget_remaining_hours_metric"
@@ -4997,7 +5101,7 @@ class PrometheusLogger(CustomLogger):
                 enum_values=enum_values,
             )
             self.litellm_team_budget_remaining_hours_metric.labels(**_labels).set(
-                self._get_remaining_hours_for_budget_reset(budget_reset_at=team.budget_reset_at)
+                self._get_remaining_hours_for_budget_reset(budget_reset_at=budget_reset_at)
             )
 
     def set_team_members_metric(self, team: LiteLLM_TeamTable) -> None:
@@ -5228,9 +5332,26 @@ class PrometheusLogger(CustomLogger):
         - Max Budget
         - Budget Reset At
         """
+        self._set_key_budget_metrics_values(
+            token=user_api_key_dict.token,
+            key_alias=user_api_key_dict.key_alias or "",
+            max_budget=user_api_key_dict.max_budget,
+            spend=user_api_key_dict.spend,
+            budget_reset_at=user_api_key_dict.budget_reset_at,
+        )
+
+    def _set_key_budget_metrics_values(
+        self,
+        *,
+        token: str | None,
+        key_alias: str,
+        max_budget: float | None,
+        spend: float | None,
+        budget_reset_at: datetime | None,
+    ):
         enum_values: Final = UserAPIKeyLabelValues(
-            hashed_api_key=user_api_key_dict.token,
-            api_key_alias=user_api_key_dict.key_alias or "",
+            hashed_api_key=token,
+            api_key_alias=key_alias,
         )
         _labels = prometheus_label_factory(
             supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_api_key_budget_metric"),
@@ -5238,21 +5359,21 @@ class PrometheusLogger(CustomLogger):
         )
         self.litellm_remaining_api_key_budget_metric.labels(**_labels).set(
             self._safe_get_remaining_budget(
-                max_budget=user_api_key_dict.max_budget,
-                spend=user_api_key_dict.spend,
+                max_budget=max_budget,
+                spend=spend,
             )
         )
 
-        if user_api_key_dict.max_budget is not None:
+        if max_budget is not None:
             _labels = prometheus_label_factory(
                 supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_api_key_max_budget_metric"),
                 enum_values=enum_values,
             )
-            self.litellm_api_key_max_budget_metric.labels(**_labels).set(user_api_key_dict.max_budget)
+            self.litellm_api_key_max_budget_metric.labels(**_labels).set(max_budget)
 
-        if user_api_key_dict.budget_reset_at is not None:
+        if budget_reset_at is not None:
             self.litellm_api_key_budget_remaining_hours_metric.labels(**_labels).set(
-                self._get_remaining_hours_for_budget_reset(budget_reset_at=user_api_key_dict.budget_reset_at)
+                self._get_remaining_hours_for_budget_reset(budget_reset_at=budget_reset_at)
             )
 
     async def _set_api_key_budget_metrics_after_api_request(
@@ -5268,6 +5389,15 @@ class PrometheusLogger(CustomLogger):
             return
 
         if user_api_key:
+            if carried is not None:
+                self._set_key_budget_metrics_values(
+                    token=user_api_key,
+                    key_alias=user_api_key_alias or "",
+                    max_budget=key_max_budget,
+                    spend=(key_spend or 0) + response_cost,
+                    budget_reset_at=carried.budget_reset_at,
+                )
+                return
             user_api_key_dict: Final = await self._assemble_key_object(
                 user_api_key=user_api_key,
                 user_api_key_alias=user_api_key_alias or "",
@@ -5343,6 +5473,16 @@ class PrometheusLogger(CustomLogger):
             return
 
         if user_id:
+            if carried is not None:
+                self._set_user_budget_metrics_values(
+                    user_id=user_id,
+                    user_email=user_email or "",
+                    user_alias=carried.user_alias or "",
+                    max_budget=user_max_budget if user_max_budget is not None else carried.max_budget,
+                    spend=(user_spend or 0) + response_cost,
+                    budget_reset_at=carried.budget_reset_at,
+                )
+                return
             user_object: Final = await self._assemble_user_object(
                 user_id=user_id,
                 spend=user_spend,
@@ -5423,10 +5563,29 @@ class PrometheusLogger(CustomLogger):
         - Max Budget
         - Budget Reset At
         """
-        enum_values: Final = UserAPIKeyLabelValues(
-            user=user.user_id,
+        self._set_user_budget_metrics_values(
+            user_id=user.user_id,
             user_email=user.user_email or "",
             user_alias=user.user_alias or "",
+            max_budget=user.max_budget,
+            spend=user.spend,
+            budget_reset_at=user.budget_reset_at,
+        )
+
+    def _set_user_budget_metrics_values(
+        self,
+        *,
+        user_id: str,
+        user_email: str,
+        user_alias: str,
+        max_budget: float | None,
+        spend: float | None,
+        budget_reset_at: datetime | None,
+    ):
+        enum_values: Final = UserAPIKeyLabelValues(
+            user=user_id,
+            user_email=user_email,
+            user_alias=user_alias,
         )
 
         _labels = prometheus_label_factory(
@@ -5435,19 +5594,19 @@ class PrometheusLogger(CustomLogger):
         )
         self.litellm_remaining_user_budget_metric.labels(**_labels).set(
             self._safe_get_remaining_budget(
-                max_budget=user.max_budget,
-                spend=user.spend,
+                max_budget=max_budget,
+                spend=spend,
             )
         )
 
-        if user.max_budget is not None:
+        if max_budget is not None:
             _labels = prometheus_label_factory(
                 supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_user_max_budget_metric"),
                 enum_values=enum_values,
             )
-            self.litellm_user_max_budget_metric.labels(**_labels).set(user.max_budget)
+            self.litellm_user_max_budget_metric.labels(**_labels).set(max_budget)
 
-        if user.budget_reset_at is not None:
+        if budget_reset_at is not None:
             _labels = prometheus_label_factory(
                 supported_enum_labels=self.get_labels_for_metric(
                     metric_name="litellm_user_budget_remaining_hours_metric"
@@ -5455,7 +5614,7 @@ class PrometheusLogger(CustomLogger):
                 enum_values=enum_values,
             )
             self.litellm_user_budget_remaining_hours_metric.labels(**_labels).set(
-                self._get_remaining_hours_for_budget_reset(budget_reset_at=user.budget_reset_at)
+                self._get_remaining_hours_for_budget_reset(budget_reset_at=budget_reset_at)
             )
 
     def _get_remaining_hours_for_budget_reset(self, budget_reset_at: datetime) -> float:
@@ -5547,8 +5706,9 @@ def _prometheus_labels_from_context(
     supported_enum_labels: list[str],
     ctx: PrometheusLabelFactoryContext,
 ) -> dict[str, str | None]:
+    sanitized: Final = ctx.sanitized_enum
     filtered_labels: Final[dict[str, str | None]] = {
-        label: ctx.sanitized_enum[label] for label in supported_enum_labels if label in ctx.sanitized_enum
+        label: sanitized.get(label) for label in supported_enum_labels
     }
 
     if UserAPIKeyLabelNames.END_USER.value in filtered_labels:
@@ -5561,10 +5721,6 @@ def _prometheus_labels_from_context(
     for k, v in ctx.tag_labels.items():
         if k in supported_enum_labels:
             filtered_labels[k] = v
-
-    for label in supported_enum_labels:
-        if label not in filtered_labels:
-            filtered_labels[label] = None
 
     return filtered_labels
 
@@ -5587,20 +5743,32 @@ def prometheus_label_factory(
     if label_context is not None:
         if label_context.enum_values is not enum_values:
             raise ValueError("label_context.enum_values must be the same object as enum_values")
-        return _prometheus_labels_from_context(supported_enum_labels, label_context)
+        cache_key: Final = id(supported_enum_labels)
+        cached: Final = label_context._labels_cache.get(cache_key)
+        if cached is None:
+            cached = _prometheus_labels_from_context(supported_enum_labels, label_context)
+            label_context._labels_cache[cache_key] = cached
+        return cached
 
     # Extract dictionary from Pydantic object
-    enum_dict: Final = _label_source(enum_values)
+    enum_dict: Mapping[str, object] = (
+        enum_values.__dict__ if type(enum_values) is UserAPIKeyLabelValues else _label_source(enum_values)
+    )
 
     # Filter supported labels and sanitize values to prevent breaking
     # the Prometheus text format (e.g. U+2028 Line Separator in label values)
-    filtered_labels: Final = {
-        label: sanitize_prometheus_label_value(value)
-        for label, value in enum_dict.items()
-        if label in supported_enum_labels
-    }
+    filtered_labels: dict[str, str | None] = {}
+    for label in supported_enum_labels:
+        if label not in enum_dict:
+            continue
+        value: object = enum_dict[label]
+        if label == "tags":
+            value = list(enum_values.tags)
+        elif label == "custom_metadata_labels":
+            value = dict(enum_values.custom_metadata_labels)
+        filtered_labels[label] = None if value is None else sanitize_prometheus_label_value(value)
 
-    if UserAPIKeyLabelNames.END_USER.value in filtered_labels:
+    if "end_user" in filtered_labels:
         get_end_user_id_for_cost_tracking: Final = get_cached_end_user_id_for_cost_tracking()
 
         filtered_labels["end_user"] = get_end_user_id_for_cost_tracking(
@@ -5608,7 +5776,7 @@ def prometheus_label_factory(
             service_type="prometheus",
         )
 
-    if enum_values.custom_metadata_labels is not None:
+    if enum_values.custom_metadata_labels:
         for key, value in enum_values.custom_metadata_labels.items():
             # check sanitized key
             sanitized_key = sanitize_prometheus_label_name(key)
@@ -5682,7 +5850,7 @@ def _get_combined_custom_metadata_from_standard_logging_payload(
     if not isinstance(standard_logging_payload, dict):
         return {}
 
-    logged_payload: Final = _LOGGED_FIELDS.validate_python(standard_logging_payload)
+    logged_payload: Final = _logged_fields(standard_logging_payload)
     standard_logging_metadata: Final = _logged_fields(logged_payload.get("metadata"))
     if not standard_logging_metadata:
         return {}
@@ -5767,11 +5935,11 @@ def get_custom_labels_from_tags(tags: Sequence[str]) -> dict[str, str]:
     }
     """
 
-    from litellm.types.integrations.prometheus import sanitize_prometheus_label_name
-
     configured_tags: Final = litellm.custom_prometheus_tags
     if configured_tags is None or len(configured_tags) == 0:
         return {}
+
+    from litellm.types.integrations.prometheus import sanitize_prometheus_label_name
 
     result: Final[dict[str, str]] = {}
 

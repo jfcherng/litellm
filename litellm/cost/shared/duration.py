@@ -1,8 +1,9 @@
 from typing import Final
 
 from litellm import verbose_logger
+from litellm.cost.shared.model_info import cached_model_info_for_cost
 from litellm.types.utils import ModelInfoBase
-from litellm.utils import cached_model_info_for_call
+
 
 _WALL_CLOCK_PRICED_MODES: Final = frozenset({"audio_transcription", "chat", "completion", "embedding", "responses"})
 
@@ -29,7 +30,7 @@ def per_second_pricing_cost(
     api_key: str | None = None,
 ) -> tuple[float, float] | None:
     try:
-        model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
+        model_info: Final = cached_model_info_for_cost(model, custom_llm_provider, api_base, api_key)
     except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
         return None
     return per_second_pricing_cost_from_info(model_info, response_time_ms, audio_seconds)
