@@ -19,10 +19,6 @@ from typing import Final, Literal, Protocol, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-try:
-    from prisma.errors import UniqueViolationError
-except ImportError:
-    UniqueViolationError = None
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import (
     CommonProxyErrors,
@@ -46,6 +42,14 @@ _MAX_SEQUENCE_RETRIES: Final = 5
 def _json(value: object) -> str:
     """Serialize a Python value for prisma-client-py Json fields (must be a string)."""
     return json.dumps(value)
+
+
+def _is_unique_violation(error: BaseException) -> bool:
+    try:
+        from prisma.errors import UniqueViolationError
+    except ImportError:
+        return False
+    return isinstance(error, UniqueViolationError)
 
 
 def _is_admin(user_api_key_dict: UserAPIKeyAuth) -> bool:
@@ -424,7 +428,7 @@ async def append_workflow_event(
             return event
 
         except Exception as e:
-            if UniqueViolationError is not None and isinstance(e, UniqueViolationError):
+            if _is_unique_violation(e):
                 if attempt == _MAX_SEQUENCE_RETRIES - 1:
                     verbose_proxy_logger.exception(
                         "Sequence number collision after %d retries for run %s",
@@ -508,7 +512,7 @@ async def append_workflow_message(
             return msg
 
         except Exception as e:
-            if UniqueViolationError is not None and isinstance(e, UniqueViolationError):
+            if _is_unique_violation(e):
                 if attempt == _MAX_SEQUENCE_RETRIES - 1:
                     verbose_proxy_logger.exception(
                         "Sequence number collision after %d retries for run %s",

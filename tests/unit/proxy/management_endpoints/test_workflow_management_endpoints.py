@@ -4,7 +4,12 @@ Uses FastAPI TestClient with a mocked prisma_client.
 """
 
 import asyncio
+import importlib.util
+import sys
+import types
 from datetime import datetime, timezone
+from importlib.machinery import ModuleSpec
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,7 +18,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from prisma.errors import UniqueViolationError
 
+from litellm.proxy.management_endpoints import workflow_management_endpoints
 from litellm.proxy.management_endpoints.workflow_management_endpoints import (
+    _is_unique_violation,
     _read_scope_caller,
     _require_run,
     router,
@@ -714,3 +721,57 @@ class TestAdminViewerReadParity:
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(_require_run(prisma, "run-1", _override_auth_admin_viewer()))
         assert exc_info.value.status_code == 404
+
+
+class _PrismaImportBlocker:
+    def __init__(self) -> None:
+        self.attempted: list[str] = []
+
+    def find_spec(self, fullname: str, path: object = None, target: object = None) -> ModuleSpec | None:
+        if fullname == "prisma" or fullname.startswith("prisma."):
+            self.attempted.append(fullname)
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return None
+
+
+class TestLazyPrismaImport:
+    def test_importing_module_does_not_import_prisma(self, monkeypatch):
+        """Importing the endpoints module must not attempt to import prisma."""
+        blocker = _PrismaImportBlocker()
+        for name in tuple(sys.modules):
+            if name == "prisma" or name.startswith("prisma."):
+                monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setattr(sys, "meta_path", [blocker, *sys.meta_path])
+
+        module_path = workflow_management_endpoints.__file__
+        assert module_path is not None
+        spec = importlib.util.spec_from_file_location("_workflow_endpoints_without_prisma", Path(module_path))
+        assert spec is not None and spec.loader is not None
+        fresh_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh_module)
+
+        assert blocker.attempted == []
+
+    def test_is_unique_violation_matches_injected_prisma_error(self, monkeypatch):
+        """A UniqueViolationError resolved lazily from prisma.errors is still recognized."""
+
+        class FakeUniqueViolationError(Exception):
+            pass
+
+        errors_module = types.ModuleType("prisma.errors")
+        errors_module.UniqueViolationError = FakeUniqueViolationError
+        prisma_module = types.ModuleType("prisma")
+        prisma_module.errors = errors_module
+        monkeypatch.setitem(sys.modules, "prisma", prisma_module)
+        monkeypatch.setitem(sys.modules, "prisma.errors", errors_module)
+
+        assert _is_unique_violation(FakeUniqueViolationError("duplicate"))
+        assert not _is_unique_violation(ValueError("other"))
+
+    def test_is_unique_violation_false_when_prisma_unavailable(self, monkeypatch):
+        """Without an importable prisma, no exception is classified as a unique violation."""
+        monkeypatch.setitem(sys.modules, "prisma", None)
+        monkeypatch.delitem(sys.modules, "prisma.errors", raising=False)
+
+        assert not _is_unique_violation(UniqueViolationError({"user_facing_error": {"message": "unique"}}))
+        assert not _is_unique_violation(RuntimeError("other"))
