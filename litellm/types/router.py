@@ -46,6 +46,7 @@ from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_c
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.custom_payload_compression import PayloadCompression
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
@@ -832,6 +833,7 @@ class updateDeployment(LiteLLMBaseModel):
     litellm_params: updateLiteLLMParams | None = None
     model_info: ModelInfo | None = None
     blocked: bool | None = None
+    payload_compression: PayloadCompression = None
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -927,6 +929,7 @@ class DeploymentTypedDict(TypedDict, total=False):
     model_name: Required[str]
     litellm_params: Required[LiteLLMParamsTypedDict]
     model_info: dict
+    payload_compression: str | None
 
 
 SPECIAL_MODEL_INFO_PARAMS = tuple(MirroredPricingParams.model_fields)
@@ -936,6 +939,7 @@ class Deployment(LiteLLMBaseModel):
     model_name: str
     litellm_params: LiteLLM_Params
     model_info: ModelInfo
+    payload_compression: PayloadCompression = None
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked. None means "don't set it
     # on create" -- the Prisma column defaults to False -- rather than "explicitly unblocked".
     blocked: bool | None = None

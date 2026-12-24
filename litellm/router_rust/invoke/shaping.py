@@ -26,6 +26,7 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
+from litellm.custom_payload_compression import PAYLOAD_COMPRESSION_METADATA_KEY, normalize_payload_compression
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
@@ -880,6 +881,12 @@ def update_kwargs_with_deployment(
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
         model_info
     )
+    kwargs.pop("payload_compression", None)
+    payload_compression: Final = normalize_payload_compression(deployment.get("payload_compression"))
+    if payload_compression is None:
+        metadata.pop(PAYLOAD_COMPRESSION_METADATA_KEY, None)
+    else:
+        metadata[PAYLOAD_COMPRESSION_METADATA_KEY] = payload_compression
     _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
     ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
     if kwargs.get("stream") and ttft_timeout is not None:

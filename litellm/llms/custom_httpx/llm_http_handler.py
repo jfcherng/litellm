@@ -62,6 +62,7 @@ from litellm.anthropic_beta_headers_manager import (
     update_headers_with_filtered_beta,
 )
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
+from litellm.custom_payload_compression import compress_request_body_for_litellm_params
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.fan_out import (
@@ -1131,10 +1132,15 @@ class BaseLLMHTTPHandler:
         response: httpx.Response | None = None
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
+                request_headers, request_body = compress_request_body_for_litellm_params(
+                    litellm_params,
+                    headers,
+                    signed_json_body if signed_json_body is not None else _dumps_json_request_body(data),
+                )
                 response = await async_httpx_client.post(
                     url=api_base,
-                    headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else _dumps_json_request_body(data)),
+                    headers=request_headers,
+                    data=request_body,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -1181,10 +1187,15 @@ class BaseLLMHTTPHandler:
 
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
+                request_headers, request_body = compress_request_body_for_litellm_params(
+                    litellm_params,
+                    headers,
+                    signed_json_body if signed_json_body is not None else _dumps_json_request_body(data),
+                )
                 response = sync_httpx_client.post(
                     url=api_base,
-                    headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else _dumps_json_request_body(data)),
+                    headers=request_headers,
+                    data=request_body,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
