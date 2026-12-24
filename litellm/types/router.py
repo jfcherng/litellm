@@ -46,10 +46,10 @@ from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_c
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.custom_payload_compression import PayloadCompression
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
+from litellm.rtk_payload_compression import RtkPayloadCompression
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
 
@@ -671,6 +671,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         default=None,
         description="Path to a ChatGPT OAuth auth.json for this deployment.",
     )
+    rtk_payload_compression: RtkPayloadCompression = None
     fireworks_forward_user_id: bool | None = Field(
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",
@@ -833,7 +834,6 @@ class updateDeployment(LiteLLMBaseModel):
     litellm_params: updateLiteLLMParams | None = None
     model_info: ModelInfo | None = None
     blocked: bool | None = None
-    payload_compression: PayloadCompression = None
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -874,6 +874,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     kubernetes_pod_discovery: ReadOnly[bool | None]
     check_provider_endpoint: ReadOnly[bool | None]
     litellm_credential_name: str | None
+    rtk_payload_compression: ReadOnly[RtkPayloadCompression]
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None
     ## VERTEX AI ##
@@ -929,7 +930,6 @@ class DeploymentTypedDict(TypedDict, total=False):
     model_name: Required[str]
     litellm_params: Required[LiteLLMParamsTypedDict]
     model_info: dict
-    payload_compression: str | None
 
 
 SPECIAL_MODEL_INFO_PARAMS = tuple(MirroredPricingParams.model_fields)
@@ -939,7 +939,6 @@ class Deployment(LiteLLMBaseModel):
     model_name: str
     litellm_params: LiteLLM_Params
     model_info: ModelInfo
-    payload_compression: PayloadCompression = None
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked. None means "don't set it
     # on create" -- the Prisma column defaults to False -- rather than "explicitly unblocked".
     blocked: bool | None = None

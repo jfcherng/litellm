@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
+from litellm.rtk_payload_compression import normalize_rtk_payload_compression
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
 )
@@ -101,7 +102,7 @@ from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
-from litellm.types.router import AllowedModelRegion, PayloadCompression, RouterErrors, UpdateRouterConfig
+from litellm.types.router import AllowedModelRegion, RouterErrors, UpdateRouterConfig
 from litellm.types.router_weights import validate_router_settings_dict
 from litellm.types.secret_managers.main import KeyManagementSystem
 from litellm.types.utils import (
@@ -1267,9 +1268,18 @@ class ModelParams(LiteLLMPydanticObjectBase):
     model_name: str
     litellm_params: dict
     model_info: ModelInfo
-    payload_compression: PayloadCompression = None
 
     model_config = ConfigDict(protected_namespaces=())
+
+    @field_validator("litellm_params", mode="before")
+    @classmethod
+    def normalize_rtk_payload_compression_in_litellm_params(cls, value: object) -> object:
+        if not isinstance(value, Mapping) or "rtk_payload_compression" not in value:
+            return value
+        return {
+            **value,
+            "rtk_payload_compression": normalize_rtk_payload_compression(value["rtk_payload_compression"]),
+        }
 
     @model_validator(mode="before")
     @classmethod

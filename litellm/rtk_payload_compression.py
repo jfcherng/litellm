@@ -1,57 +1,60 @@
-"""Per-model request payload compression helpers.
+"""Per-model request payload compression helpers for the RTK fork.
 
-A deployment may set a top-level ``payload_compression`` field:
+A deployment configures ``rtk_payload_compression`` inside ``litellm_params``:
 
-    payload_compression: zstd        # level 3
-    payload_compression: zstd:5
-    payload_compression: gzip        # level 1
-    payload_compression: gzip:6
+    litellm_params:
+      model: hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash
+      rtk_payload_compression: zstd        # level 3
+      rtk_payload_compression: zstd:5
+      rtk_payload_compression: gzip        # level 1
+      rtk_payload_compression: gzip:6
 
 The router's deployment shaping copies the normalized setting into request
-metadata under ``PAYLOAD_COMPRESSION_METADATA_KEY`` and the common HTTP call
+metadata under ``RTK_PAYLOAD_COMPRESSION_METADATA_KEY`` and the common HTTP call
 handlers compress the JSON request body with it before posting.
 """
 
 import gzip
+import importlib
 from collections.abc import Mapping
-from typing import Annotated, Final, TypeAlias
+from typing import Annotated, Final, Protocol, TypeAlias, cast
 
 from pydantic import BeforeValidator
 
-PAYLOAD_COMPRESSION_DEFAULT_LEVELS: Final[Mapping[str, int]] = {"gzip": 1, "zstd": 3}
-PAYLOAD_COMPRESSION_LEVEL_RANGES: Final[Mapping[str, tuple[int, int]]] = {"gzip": (0, 9), "zstd": (1, 22)}
-PAYLOAD_COMPRESSION_METADATA_KEY: Final = "_payload_compression"
-_PAYLOAD_COMPRESSION_MIN_BYTES: Final = 1024
+RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS: Final[Mapping[str, int]] = {"gzip": 1, "zstd": 3}
+RTK_PAYLOAD_COMPRESSION_LEVEL_RANGES: Final[Mapping[str, tuple[int, int]]] = {"gzip": (0, 9), "zstd": (1, 22)}
+RTK_PAYLOAD_COMPRESSION_METADATA_KEY: Final = "_rtk_payload_compression"
+_RTK_PAYLOAD_COMPRESSION_MIN_BYTES: Final = 1024
 
 
-def parse_payload_compression(value: object) -> tuple[str, int] | None:
-    """Parse ``payload_compression`` into ``(codec, level)``."""
+def parse_rtk_payload_compression(value: object) -> tuple[str, int] | None:
+    """Parse ``rtk_payload_compression`` into ``(codec, level)``."""
     if value is None:
         return None
     if not isinstance(value, str):
         raise ValueError(
-            f"payload_compression must be a string like 'gzip', 'gzip:6', 'zstd' or 'zstd:5', got {value!r}"
+            f"rtk_payload_compression must be a string like 'gzip', 'gzip:6', 'zstd' or 'zstd:5', got {value!r}"
         )
     normalized = value.strip().lower()
     if normalized in ("", "none", "null"):
         return None
     codec, sep, level_text = normalized.partition(":")
-    if codec not in PAYLOAD_COMPRESSION_DEFAULT_LEVELS:
-        raise ValueError(f"payload_compression codec must be 'gzip' or 'zstd', got {value!r}")
+    if codec not in RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS:
+        raise ValueError(f"rtk_payload_compression codec must be 'gzip' or 'zstd', got {value!r}")
     if not sep:
-        return codec, PAYLOAD_COMPRESSION_DEFAULT_LEVELS[codec]
+        return codec, RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS[codec]
     if not level_text.isdigit():
-        raise ValueError(f"payload_compression level must be a non-negative integer, got {value!r}")
+        raise ValueError(f"rtk_payload_compression level must be a non-negative integer, got {value!r}")
     level = int(level_text)
-    low, high = PAYLOAD_COMPRESSION_LEVEL_RANGES[codec]
+    low, high = RTK_PAYLOAD_COMPRESSION_LEVEL_RANGES[codec]
     if not low <= level <= high:
-        raise ValueError(f"payload_compression {codec} level must be between {low} and {high}, got {value!r}")
+        raise ValueError(f"rtk_payload_compression {codec} level must be between {low} and {high}, got {value!r}")
     return codec, level
 
 
-def normalize_payload_compression(value: object) -> str | None:
-    """Normalize ``payload_compression`` without losing an explicit level."""
-    parsed = parse_payload_compression(value)
+def normalize_rtk_payload_compression(value: object) -> str | None:
+    """Normalize ``rtk_payload_compression`` without losing an explicit level."""
+    parsed = parse_rtk_payload_compression(value)
     if parsed is None:
         return None
     codec, level = parsed
@@ -60,7 +63,7 @@ def normalize_payload_compression(value: object) -> str | None:
     return f"{codec}:{level}"
 
 
-PayloadCompression: TypeAlias = Annotated[str | None, BeforeValidator(normalize_payload_compression)]
+RtkPayloadCompression: TypeAlias = Annotated[str | None, BeforeValidator(normalize_rtk_payload_compression)]
 
 
 def _warn_invalid(exc: ValueError) -> None:
@@ -71,18 +74,26 @@ def _warn_invalid(exc: ValueError) -> None:
 
 def _parse_setting(value: object) -> tuple[str, int] | None:
     try:
-        return parse_payload_compression(value)
+        return parse_rtk_payload_compression(value)
     except ValueError as exc:
         _warn_invalid(exc)
         return None
 
 
-def _compress_zstd(raw: bytes, level: int) -> bytes:
+class _ZstdCodec(Protocol):
+    def compress(self, data: bytes, level: int) -> bytes: ...
+
+
+def _load_zstd_codec() -> _ZstdCodec:
     try:
-        from compression import zstd as zstd_codec  # Python 3.14+
+        module = importlib.import_module("compression.zstd")
     except ImportError:
-        from backports import zstd as zstd_codec
-    return zstd_codec.compress(raw, level)
+        module = importlib.import_module("backports.zstd")
+    return cast(_ZstdCodec, module)
+
+
+def _compress_zstd(raw: bytes, level: int) -> bytes:
+    return _load_zstd_codec().compress(raw, level)
 
 
 def _log_fallback(message: str, *args: object) -> None:
@@ -98,12 +109,12 @@ def _log_compressed(mode: str, raw_size: int, compressed_size: int) -> None:
 
 
 def compress_request_body(
-    payload_compression: object,
+    rtk_payload_compression: object,
     headers: dict[str, object] | None,
     content: str | bytes | None,
 ) -> tuple[dict[str, object] | None, str | bytes | None]:
-    setting = _parse_setting(payload_compression)
-    if setting is None or content is None or not isinstance(content, (str, bytes, bytearray, memoryview)):
+    setting = _parse_setting(rtk_payload_compression)
+    if setting is None or content is None:
         return headers, content
     mode, level = setting
     header_items: list[tuple[str, str]] = []
@@ -115,7 +126,7 @@ def compress_request_body(
     if "json" not in lowered.get("content-type", "").lower():
         return headers, content
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-    if len(raw) < _PAYLOAD_COMPRESSION_MIN_BYTES:
+    if len(raw) < _RTK_PAYLOAD_COMPRESSION_MIN_BYTES:
         return headers, content
     try:
         if mode == "zstd":
@@ -124,11 +135,11 @@ def compress_request_body(
             compressed = gzip.compress(raw, compresslevel=level, mtime=0)
     except Exception as exc:  # noqa: BLE001 - zstd backend may be absent
         if mode == "zstd":
-            _log_fallback("payload_compression=zstd unavailable (%s); falling back to gzip", exc)
+            _log_fallback("rtk_payload_compression=zstd unavailable (%s); falling back to gzip", exc)
             mode = "gzip"
-            compressed = gzip.compress(raw, compresslevel=PAYLOAD_COMPRESSION_DEFAULT_LEVELS["gzip"], mtime=0)
+            compressed = gzip.compress(raw, compresslevel=RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS["gzip"], mtime=0)
         else:
-            _log_fallback("payload_compression=%s failed (%s); sending uncompressed", mode, exc)
+            _log_fallback("rtk_payload_compression=%s failed (%s); sending uncompressed", mode, exc)
             return headers, content
     if len(compressed) >= len(raw):
         return headers, content
@@ -145,8 +156,8 @@ def _setting_from_litellm_params(litellm_params: Mapping[str, object] | None) ->
         return None
     for key in ("metadata", "litellm_metadata"):
         bucket = litellm_params.get(key)
-        if isinstance(bucket, Mapping) and PAYLOAD_COMPRESSION_METADATA_KEY in bucket:
-            return bucket.get(PAYLOAD_COMPRESSION_METADATA_KEY)
+        if isinstance(bucket, Mapping) and RTK_PAYLOAD_COMPRESSION_METADATA_KEY in bucket:
+            return cast(Mapping[str, object], bucket).get(RTK_PAYLOAD_COMPRESSION_METADATA_KEY)
     return None
 
 

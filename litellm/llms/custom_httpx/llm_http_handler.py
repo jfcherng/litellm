@@ -62,7 +62,6 @@ from litellm.anthropic_beta_headers_manager import (
     update_headers_with_filtered_beta,
 )
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
-from litellm.custom_payload_compression import compress_request_body_for_litellm_params
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.fan_out import (
@@ -208,6 +207,7 @@ from litellm.responses.streaming_iterator import (
     with_token_limit_checks,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.rtk_payload_compression import compress_request_body_for_litellm_params
 from litellm.types.containers.main import (
     ContainerFileListResponse,
     ContainerListResponse,

@@ -128,6 +128,7 @@ class ProviderConnection:
     azure_scope: str | None = None
     azure_ad_token_provider: Callable[[], str] | None = None
     litellm_credential_name: str | None = None
+    rtk_payload_compression: str | None = None
     configurable_clientside_auth_params: "Sequence[str | ConfigurableClientsideParamsCustomAuth] | None" = None
     use_xai_oauth: bool | None = None
     chatgpt_auth_file: str | None = None

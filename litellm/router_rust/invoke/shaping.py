@@ -26,7 +26,6 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
-from litellm.custom_payload_compression import PAYLOAD_COMPRESSION_METADATA_KEY, normalize_payload_compression
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
@@ -58,6 +57,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     set_io_token_rate_limit_request_kwargs,
 )
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
+from litellm.rtk_payload_compression import RTK_PAYLOAD_COMPRESSION_METADATA_KEY, normalize_rtk_payload_compression
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.router import (
     Deployment,
@@ -881,12 +881,12 @@ def update_kwargs_with_deployment(
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
         model_info
     )
-    kwargs.pop("payload_compression", None)
-    payload_compression: Final = normalize_payload_compression(deployment.get("payload_compression"))
-    if payload_compression is None:
-        metadata.pop(PAYLOAD_COMPRESSION_METADATA_KEY, None)
+    kwargs.pop("rtk_payload_compression", None)
+    rtk_payload_compression: Final = normalize_rtk_payload_compression(deployment_params.get("rtk_payload_compression"))
+    if rtk_payload_compression is None:
+        metadata.pop(RTK_PAYLOAD_COMPRESSION_METADATA_KEY, None)
     else:
-        metadata[PAYLOAD_COMPRESSION_METADATA_KEY] = payload_compression
+        metadata[RTK_PAYLOAD_COMPRESSION_METADATA_KEY] = rtk_payload_compression
     _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
     ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
     if kwargs.get("stream") and ttft_timeout is not None:

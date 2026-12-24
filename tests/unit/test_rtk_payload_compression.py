@@ -5,17 +5,18 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from litellm.custom_payload_compression import (
-    PAYLOAD_COMPRESSION_METADATA_KEY,
-    compress_request_body,
-    compress_request_body_for_litellm_params,
-    normalize_payload_compression,
-    parse_payload_compression,
-)
 from litellm.proxy._types import ConfigYAML, ModelParams
 from litellm.router_python_host import python_host
 from litellm.router_rust.invoke.shaping import Shaping, update_kwargs_with_deployment
-from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, updateDeployment
+from litellm.rtk_payload_compression import (
+    RTK_PAYLOAD_COMPRESSION_METADATA_KEY,
+    compress_request_body,
+    compress_request_body_for_litellm_params,
+    normalize_rtk_payload_compression,
+    parse_rtk_payload_compression,
+)
+from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, updateDeployment, updateLiteLLMParams
+from litellm.utils import get_non_default_completion_params
 
 
 @pytest.mark.parametrize(
@@ -37,17 +38,17 @@ from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, updateDe
         ("gzip:9", ("gzip", 9)),
     ],
 )
-def test_parse_payload_compression_accepts_valid_settings(value: object, expected: tuple[str, int] | None):
-    assert parse_payload_compression(value) == expected
+def test_parse_rtk_payload_compression_accepts_valid_settings(value: object, expected: tuple[str, int] | None):
+    assert parse_rtk_payload_compression(value) == expected
 
 
 @pytest.mark.parametrize(
     "value",
     ["lz4", "zstd:0", "zstd:23", "gzip:10", "gzip:-1", "gzip:", "zstd:abc", "zstd:5:1", " zstd : 5 ", 5],
 )
-def test_parse_payload_compression_rejects_invalid_settings(value: object):
+def test_parse_rtk_payload_compression_rejects_invalid_settings(value: object):
     with pytest.raises(ValueError):
-        parse_payload_compression(value)
+        parse_rtk_payload_compression(value)
 
 
 @pytest.mark.parametrize(
@@ -62,8 +63,8 @@ def test_parse_payload_compression_rejects_invalid_settings(value: object):
         ("gzip", "gzip"),
     ],
 )
-def test_normalize_payload_compression(value: object, expected: str | None):
-    assert normalize_payload_compression(value) == expected
+def test_normalize_rtk_payload_compression(value: object, expected: str | None):
+    assert normalize_rtk_payload_compression(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -77,59 +78,68 @@ def test_normalize_payload_compression(value: object, expected: str | None):
         ("gzip:6", "gzip:6"),
     ],
 )
-def test_pydantic_models_normalize_payload_compression(value: object, expected: str | None):
+def test_pydantic_models_normalize_rtk_payload_compression(value: object, expected: str | None):
     deployment = Deployment(
         model_name="test-model",
-        litellm_params=LiteLLM_Params(model="hosted_vllm/test-model"),
+        litellm_params=LiteLLM_Params(model="hosted_vllm/test-model", rtk_payload_compression=value),
         model_info=ModelInfo(),
-        payload_compression=value,
     )
-    assert deployment.payload_compression == expected
-    assert deployment.model_dump()["payload_compression"] == expected
+    assert deployment.litellm_params.rtk_payload_compression == expected
+    assert deployment.model_dump()["litellm_params"]["rtk_payload_compression"] == expected
 
-    update = updateDeployment(payload_compression=value)
-    assert update.payload_compression == expected
+    update = updateDeployment(litellm_params=updateLiteLLMParams(rtk_payload_compression=value))
+    assert update.litellm_params is not None
+    assert update.litellm_params.rtk_payload_compression == expected
 
-    model_params = ModelParams(model_name="test-model", litellm_params={}, payload_compression=value)
-    assert model_params.payload_compression == expected
+    model_params = ModelParams(model_name="test-model", litellm_params={"rtk_payload_compression": value})
+    assert model_params.litellm_params["rtk_payload_compression"] == expected
 
 
 @pytest.mark.parametrize("value", ["lz4", "zstd:0", "zstd:23", "gzip:10", "gzip:", "zstd:5:1", 5])
-def test_pydantic_models_reject_invalid_payload_compression(value: object):
+def test_pydantic_models_reject_invalid_rtk_payload_compression(value: object):
     with pytest.raises(ValidationError):
         Deployment(
             model_name="test-model",
-            litellm_params=LiteLLM_Params(model="hosted_vllm/test-model"),
-            payload_compression=value,
+            litellm_params=LiteLLM_Params(model="hosted_vllm/test-model", rtk_payload_compression=value),
+            model_info=ModelInfo(),
         )
     with pytest.raises(ValidationError):
-        updateDeployment(payload_compression=value)
+        updateDeployment(litellm_params=updateLiteLLMParams(rtk_payload_compression=value))
     with pytest.raises(ValidationError):
-        ModelParams(model_name="test-model", litellm_params={}, payload_compression=value)
+        ModelParams(model_name="test-model", litellm_params={"rtk_payload_compression": value})
 
 
-def test_config_yaml_exposes_payload_compression_schema_and_validates_values():
+def test_config_yaml_validates_nested_rtk_payload_compression():
     parsed = ConfigYAML.model_validate(
         {
             "model_list": [
-                {"model_name": "test-model", "litellm_params": {}, "payload_compression": "zstd:5"},
+                {
+                    "model_name": "test-model",
+                    "litellm_params": {"rtk_payload_compression": " ZSTD:05 "},
+                },
             ]
         }
     )
     assert parsed.model_list is not None
-    assert parsed.model_list[0].payload_compression == "zstd:5"
-
-    schema = ConfigYAML.model_json_schema()
-    assert "payload_compression" in schema["$defs"]["ModelParams"]["properties"]
+    assert parsed.model_list[0].litellm_params["rtk_payload_compression"] == "zstd:5"
 
     with pytest.raises(ValidationError):
         ConfigYAML.model_validate(
             {
                 "model_list": [
-                    {"model_name": "test-model", "litellm_params": {}, "payload_compression": "lz4"},
+                    {
+                        "model_name": "test-model",
+                        "litellm_params": {"rtk_payload_compression": "lz4"},
+                    },
                 ]
             }
         )
+
+
+def test_rtk_payload_compression_is_not_forwarded_as_provider_param():
+    result = get_non_default_completion_params({"rtk_payload_compression": "zstd:5", "a_provider_specific_param": 1})
+
+    assert result == {"a_provider_specific_param": 1}
 
 
 def _shaping() -> Shaping:
@@ -154,20 +164,19 @@ def _shaping() -> Shaping:
         (None, None),
     ],
 )
-def test_shaping_sets_request_metadata_and_strips_client_override(
-    deployment_value: str | None, expected: str | None
-):
+def test_shaping_sets_request_metadata_and_strips_client_override(deployment_value: str | None, expected: str | None):
+    litellm_params: dict[str, object] = {"model": "hosted_vllm/test-model"}
+    if deployment_value is not None:
+        litellm_params["rtk_payload_compression"] = deployment_value
     deployment: dict[str, object] = {
         "model_name": "test-model",
-        "litellm_params": {"model": "hosted_vllm/test-model"},
+        "litellm_params": litellm_params,
         "model_info": {},
     }
-    if deployment_value is not None:
-        deployment["payload_compression"] = deployment_value
     kwargs: dict[str, object] = {
         "model": "test-model",
-        "metadata": {"caller": "value", PAYLOAD_COMPRESSION_METADATA_KEY: "gzip:9"},
-        "payload_compression": "gzip:9",
+        "metadata": {"caller": "value", RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "gzip:9"},
+        "rtk_payload_compression": "gzip:9",
     }
 
     update_kwargs_with_deployment(_shaping(), deployment, kwargs, usage=None)
@@ -175,8 +184,26 @@ def test_shaping_sets_request_metadata_and_strips_client_override(
     metadata = kwargs["metadata"]
     assert isinstance(metadata, dict)
     assert metadata["caller"] == "value"
-    assert metadata.get(PAYLOAD_COMPRESSION_METADATA_KEY) == expected
-    assert "payload_compression" not in kwargs
+    assert metadata.get(RTK_PAYLOAD_COMPRESSION_METADATA_KEY) == expected
+    assert "rtk_payload_compression" not in kwargs
+
+
+def test_shaping_ignores_compression_settings_outside_litellm_params():
+    deployment: dict[str, object] = {
+        "model_name": "test-model",
+        "litellm_params": {"model": "hosted_vllm/test-model"},
+        "model_info": {},
+        "rtk_payload_compression": "zstd:5",
+        "payload_compression": "gzip:6",
+    }
+    kwargs: dict[str, object] = {"model": "test-model"}
+
+    update_kwargs_with_deployment(_shaping(), deployment, kwargs, usage=None)
+
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    assert RTK_PAYLOAD_COMPRESSION_METADATA_KEY not in metadata
+    assert "rtk_payload_compression" not in kwargs
 
 
 def _json_body() -> str:
@@ -272,9 +299,9 @@ def test_compress_request_body_skips_invalid_runtime_setting():
 @pytest.mark.parametrize(
     ("litellm_params", "expected_encoding"),
     [
-        ({"metadata": {PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5"}}, "zstd"),
-        ({"litellm_metadata": {PAYLOAD_COMPRESSION_METADATA_KEY: "gzip:6"}}, "gzip"),
-        ({"metadata": {}, "litellm_metadata": {PAYLOAD_COMPRESSION_METADATA_KEY: "zstd"}}, "zstd"),
+        ({"metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5"}}, "zstd"),
+        ({"litellm_metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "gzip:6"}}, "gzip"),
+        ({"metadata": {}, "litellm_metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd"}}, "zstd"),
         ({"metadata": {}}, None),
         ({"metadata": {}, "litellm_metadata": {}}, None),
         (None, None),
@@ -302,9 +329,11 @@ def test_shaped_metadata_drives_compression_in_handler_helper():
     body = _json_body()
     deployment: dict[str, object] = {
         "model_name": "test-model",
-        "litellm_params": {"model": "hosted_vllm/test-model"},
+        "litellm_params": {
+            "model": "hosted_vllm/test-model",
+            "rtk_payload_compression": "zstd:5",
+        },
         "model_info": {},
-        "payload_compression": "zstd:5",
     }
     kwargs: dict[str, object] = {"model": "test-model"}
     update_kwargs_with_deployment(_shaping(), deployment, kwargs, usage=None)
