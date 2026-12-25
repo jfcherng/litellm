@@ -8,7 +8,7 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain, takewhile
+from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -42,7 +42,10 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_deep_copy,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    invalid_type_message,
+    thinking_block_without_text_offset,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockConverseMessagesProcessor,
     _bedrock_converse_messages_pt,
@@ -3156,6 +3159,85 @@ class AmazonConverseConfig(BaseConfig):
         return thinking_blocks_list
 
     @staticmethod
+    def _text_length(content: ContentBlock) -> int:
+        if "text" not in content:
+            return 0
+        return len(parse_content_for_reasoning(content["text"])[1] or "")
+
+    @staticmethod
+    def _citation_text_length(content: ContentBlock) -> int:
+        if "citationsContent" not in content:
+            return 0
+        return sum(
+            len(text)
+            for part in content["citationsContent"].get("content") or ()
+            if isinstance(text := part.get("text"), str)
+        )
+
+    @staticmethod
+    def _text_written_before_reasoning(content_blocks: Sequence[ContentBlock]) -> tuple[int, ...]:
+        """
+        For each ``reasoningContent`` block, the length of the response text written before it.
+        """
+        written_before: Final = tuple(
+            accumulate(
+                (
+                    AmazonConverseConfig._text_length(content) + AmazonConverseConfig._citation_text_length(content)
+                    for content in content_blocks
+                ),
+                initial=0,
+            )
+        )
+        return tuple(
+            before + AmazonConverseConfig._text_length(content)
+            for content, before in zip(content_blocks, written_before)
+            if "reasoningContent" in content
+        )
+
+    @staticmethod
+    def _at_text_offset(
+        block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, text_offset: int
+    ) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock:
+        if not text_offset:
+            return block
+        if block["type"] == "thinking":
+            return {**block, "text_offset": text_offset}
+        return {**block, "text_offset": text_offset}
+
+    @staticmethod
+    def _without_text_offsets(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        return cast(  # cast-ok: the same blocks minus text_offset
+            "tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]",
+            tuple(thinking_block_without_text_offset(block) for block in thinking_blocks or ()),
+        )
+
+    @staticmethod
+    def _written_after_text(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+        content_blocks: Sequence[ContentBlock],
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        """
+        signed_positions: Final = tuple(
+            index
+            for index, block in enumerate(
+                content["reasoningContent"] for content in content_blocks if "reasoningContent" in content
+            )
+            if "reasoningText" in block or "redactedContent" in block
+        )
+        offsets: Final = AmazonConverseConfig._text_written_before_reasoning(content_blocks)
+        if len(signed_positions) != len(thinking_blocks):
+            return tuple(thinking_blocks)
+        return tuple(
+            AmazonConverseConfig._at_text_offset(block, offsets[position])
+            for block, position in zip(thinking_blocks, signed_positions)
+        )
+
+    @staticmethod
     def _parse_cache_details(usage: ConverseTokenUsageBlock) -> "CacheCreationTokenDetails | None":
         """Split ``cacheDetails`` into 5m/1h buckets, or ``None`` unless the split fully
         accounts for ``cacheWriteInputTokens``, since a partial or unrecognized-ttl
@@ -3535,6 +3617,10 @@ class AmazonConverseConfig(BaseConfig):
             if json_mode_content_str is not None:
                 json_mode_content_str = AmazonConverseConfig._unwrap_bedrock_properties(json_mode_content_str)
                 chat_completion_message["content"] = json_mode_content_str
+                if "thinking_blocks" in chat_completion_message:
+                    chat_completion_message["thinking_blocks"] = list(  # rebind-ok: response is built in place
+                        AmazonConverseConfig._without_text_offsets(chat_completion_message["thinking_blocks"])
+                    )
             return None
 
         # Mixed: filter out json_tool_call, keep real tools.
@@ -3665,7 +3751,11 @@ class AmazonConverseConfig(BaseConfig):
 
         if reasoningContentBlocks is not None:
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
-            chat_completion_message["thinking_blocks"] = self._transform_thinking_blocks(reasoningContentBlocks)
+            chat_completion_message["thinking_blocks"] = list(
+                self._written_after_text(
+                    self._transform_thinking_blocks(reasoningContentBlocks), message["content"] if message else ()
+                )
+            )
         chat_completion_message["content"] = content_str
         filtered_tools: Final = self._filter_json_mode_tools(
             json_mode=resolved_json_mode,
