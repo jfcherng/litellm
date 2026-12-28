@@ -17,6 +17,7 @@ metadata under ``RTK_PAYLOAD_COMPRESSION_METADATA_KEY`` and
 compress the JSON request body with them before posting.
 """
 
+import asyncio
 import gzip
 import hashlib
 import importlib
@@ -973,6 +974,24 @@ def _record_fallback_retry_outcome(
     )
 
 
+async def _compress_request_body_result_for_litellm_params_async(
+    litellm_params: Mapping[str, object] | None,
+    headers: dict[str, object] | None,
+    content: str | bytes | None,
+    *,
+    force_plain: bool = False,
+    model_label: str | None = None,
+) -> RtkPayloadCompressionResult:
+    return await asyncio.to_thread(
+        compress_request_body_result_for_litellm_params,
+        litellm_params,
+        headers,
+        content,
+        force_plain=force_plain,
+        model_label=model_label,
+    )
+
+
 async def _retry_plain_zstd_async(
     client: _AsyncPostClient,
     *,
@@ -988,7 +1007,7 @@ async def _retry_plain_zstd_async(
     call_id: str | None,
 ) -> httpx.Response:
     try:
-        retry_compression = compress_request_body_result_for_litellm_params(
+        retry_compression: Final = await _compress_request_body_result_for_litellm_params_async(
             litellm_params,
             headers,
             raw_body,
@@ -1083,7 +1102,7 @@ async def post_request_with_rtk_compression_async(
     """Compress a request and resend once as plain zstd on an unknown dictionary 428."""
     model_label = model_label_from_litellm_params(litellm_params)
     call_id = _fallback_call_id(logging_obj, headers)
-    compression = compress_request_body_result_for_litellm_params(
+    compression: Final = await _compress_request_body_result_for_litellm_params_async(
         litellm_params,
         headers,
         raw_body,
