@@ -1,22 +1,47 @@
 import gzip
 import hashlib
 import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
+from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.proxy._types import ConfigYAML, ModelParams
 from litellm.router_python_host import python_host
 from litellm.router_rust.invoke.shaping import Shaping, update_kwargs_with_deployment
 from litellm.rtk_payload_compression import (
+    RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY,
     RTK_PAYLOAD_COMPRESSION_METADATA_KEY,
     compress_request_body,
     compress_request_body_for_litellm_params,
     normalize_rtk_payload_compression,
+    normalize_rtk_payload_compression_dict,
     parse_rtk_payload_compression,
+    parse_rtk_zstd_dict_header,
 )
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, updateDeployment, updateLiteLLMParams
 from litellm.utils import get_non_default_completion_params
+
+
+@pytest.fixture(autouse=True)
+def _reset_rtk_compression_state():
+    from litellm import rtk_payload_compression as rpc
+
+    def clear() -> None:
+        rpc._warned_keys.clear()
+        rpc._cooldowns.clear()
+        rpc._snapshots.clear()
+        rpc._zstd_dict_cache.clear()
+        rpc._zstd_digested_cache.clear()
+        rpc._zstd_dict_failures.clear()
+
+    clear()
+    yield
+    clear()
 
 
 @pytest.mark.parametrize(
@@ -349,3 +374,981 @@ def test_shaped_metadata_drives_compression_in_handler_helper():
     assert isinstance(out_body, bytes)
     assert out_headers["Content-Encoding"] == "zstd"
     assert _decompress("zstd", out_body) == body.encode("utf-8")
+
+
+_HEX64_LOWER = "0123456789abcdef" * 4
+_HEX64_UPPER = _HEX64_LOWER.upper()
+
+
+def _zstd_codec():
+    try:
+        from compression import zstd as codec
+    except ImportError:
+        try:
+            from backports import zstd as codec
+        except ImportError:
+            pytest.skip("zstd module unavailable")
+    if not hasattr(codec, "train_dict") or not hasattr(codec, "ZstdDict"):
+        pytest.skip("zstd dictionary API unavailable")
+    return codec
+
+
+def _dict_samples(seed: str = "hello world") -> list[bytes]:
+    return [
+        json.dumps(
+            {"messages": [{"role": "user", "content": f"{seed} sample {i} " * 8}]},
+            separators=(",", ":"),
+        ).encode()
+        for i in range(64)
+    ]
+
+
+def _trained_dict(codec, seed: str = "hello world"):
+    return codec.train_dict(_dict_samples(seed), 1024)
+
+
+def _setup_dict_dir(
+    tmp_path,
+    *,
+    name: str = "deepseek-v1",
+    manifest: bool = True,
+    corrupt_manifest: bool = False,
+    corrupt_dict: bool = False,
+    seed: str = "hello world",
+) -> tuple[str, bytes, object]:
+    codec = _zstd_codec()
+    trained = _trained_dict(codec, seed)
+    dict_bytes = b"this is not a zstd dictionary" if corrupt_dict else trained.dict_content
+    sha = hashlib.sha256(dict_bytes).hexdigest()
+    (tmp_path / f"{name}.dict").write_bytes(dict_bytes)
+    if manifest:
+        manifest_path = tmp_path / "manifest.json"
+        if corrupt_manifest:
+            manifest_path.write_text("{not json")
+        else:
+            manifest_data = {
+                "version": 1,
+                "dicts": [
+                    {
+                        "name": name,
+                        "sha256": sha,
+                        "size": len(dict_bytes),
+                        "dict_id": getattr(trained, "dict_id", 0),
+                        "level": 6,
+                        "trained_at": "2026-12-28",
+                        "ratio": 3.4,
+                    }
+                ],
+            }
+            manifest_path.write_text(json.dumps(manifest_data))
+    return sha, dict_bytes, trained
+
+
+def _zstd_decompress_with_dict(codec, data: bytes, dict_bytes: bytes) -> bytes:
+    return codec.decompress(data, zstd_dict=codec.ZstdDict(dict_bytes).as_digested_dict)
+
+
+def _lower_headers(headers: dict[str, object]) -> dict[str, object]:
+    return {str(key).lower(): value for key, value in headers.items()}
+
+
+def _provider_config(*, should_retry: bool = False) -> Mock:
+    config = Mock()
+    config.max_retry_on_unprocessable_entity_error = 1
+    config.should_retry_llm_api_inside_llm_translation_on_http_error = Mock(return_value=should_retry)
+    config.transform_request_on_unprocessable_entity_error = Mock(side_effect=lambda e, request_data: request_data)
+    config.get_error_class = Mock(
+        side_effect=lambda error_message, status_code, headers: RuntimeError(f"provider error {status_code}")
+    )
+    return config
+
+
+def _http_response(status_code: int, headers: dict[str, str] | None = None) -> httpx.Response:
+    return httpx.Response(status_code, headers=headers, content=b'{"error":"x"}')
+
+
+def _http_status_error(status_code: int, headers: dict[str, str] | None = None) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://upstream/v1/chat/completions")
+    response = httpx.Response(status_code, headers=headers, request=request, content=b'{"error":"x"}')
+    return httpx.HTTPStatusError(f"HTTP {status_code}", request=request, response=response)
+
+
+def _metric_sample(name: str, labels: dict[str, str]) -> float:
+    from prometheus_client import REGISTRY
+
+    value = REGISTRY.get_sample_value(name, labels)
+    return 0.0 if value is None else value
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("none", None),
+        (" NONE ", None),
+        ("sha256:" + _HEX64_LOWER, "sha256:" + _HEX64_LOWER),
+        (_HEX64_LOWER, "sha256:" + _HEX64_LOWER),
+        (_HEX64_UPPER, "sha256:" + _HEX64_LOWER),
+        (" SHA256:" + _HEX64_UPPER + " ", "sha256:" + _HEX64_LOWER),
+    ],
+)
+def test_parse_rtk_zstd_dict_header(value: object, expected: str | None):
+    assert parse_rtk_zstd_dict_header(value) == expected
+
+
+@pytest.mark.parametrize("value", ["sha256:abc", "sha256:", "not-a-sha", 5])
+def test_parse_rtk_zstd_dict_header_rejects_invalid_values(value: object):
+    with pytest.raises(ValueError):
+        parse_rtk_zstd_dict_header(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("", None),
+        (" none ", None),
+        ("NULL", None),
+        ("deepseek-v1", "deepseek-v1"),
+        (" deepseek-v1 ", "deepseek-v1"),
+        (_HEX64_LOWER, "sha256:" + _HEX64_LOWER),
+        (_HEX64_UPPER, "sha256:" + _HEX64_LOWER),
+        ("sha256:" + _HEX64_LOWER, "sha256:" + _HEX64_LOWER),
+        (" SHA256:" + _HEX64_UPPER + " ", "sha256:" + _HEX64_LOWER),
+    ],
+)
+def test_normalize_rtk_payload_compression_dict(value: object, expected: str | None):
+    assert normalize_rtk_payload_compression_dict(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("none", None),
+        ("deepseek-v1", "deepseek-v1"),
+        (_HEX64_LOWER, "sha256:" + _HEX64_LOWER),
+        (" SHA256:" + _HEX64_UPPER + " ", "sha256:" + _HEX64_LOWER),
+    ],
+)
+def test_pydantic_models_normalize_rtk_payload_compression_dict(value: object, expected: str | None):
+    deployment = Deployment(
+        model_name="test-model",
+        litellm_params=LiteLLM_Params(model="hosted_vllm/test-model", rtk_payload_compression_dict=value),
+        model_info=ModelInfo(),
+    )
+    assert deployment.litellm_params.rtk_payload_compression_dict == expected
+    assert deployment.model_dump()["litellm_params"]["rtk_payload_compression_dict"] == expected
+
+    update = updateDeployment(litellm_params=updateLiteLLMParams(rtk_payload_compression_dict=value))
+    assert update.litellm_params is not None
+    assert update.litellm_params.rtk_payload_compression_dict == expected
+
+    model_params = ModelParams(model_name="test-model", litellm_params={"rtk_payload_compression_dict": value})
+    assert model_params.litellm_params["rtk_payload_compression_dict"] == expected
+
+
+@pytest.mark.parametrize("value", [5, ["deepseek-v1"], "sha256:abc", "sha256:", "sha256:" + "a" * 63])
+def test_pydantic_models_reject_invalid_rtk_payload_compression_dict(value: object):
+    with pytest.raises(ValidationError):
+        Deployment(
+            model_name="test-model",
+            litellm_params=LiteLLM_Params(model="hosted_vllm/test-model", rtk_payload_compression_dict=value),
+            model_info=ModelInfo(),
+        )
+    with pytest.raises(ValidationError):
+        updateDeployment(litellm_params=updateLiteLLMParams(rtk_payload_compression_dict=value))
+    with pytest.raises(ValidationError):
+        ModelParams(model_name="test-model", litellm_params={"rtk_payload_compression_dict": value})
+
+
+def test_config_yaml_validates_nested_rtk_payload_compression_dict():
+    parsed = ConfigYAML.model_validate(
+        {
+            "model_list": [
+                {
+                    "model_name": "test-model",
+                    "litellm_params": {"rtk_payload_compression_dict": " SHA256:" + _HEX64_UPPER + " "},
+                },
+            ]
+        }
+    )
+    assert parsed.model_list is not None
+    assert parsed.model_list[0].litellm_params["rtk_payload_compression_dict"] == "sha256:" + _HEX64_LOWER
+
+    with pytest.raises(ValidationError):
+        ConfigYAML.model_validate(
+            {
+                "model_list": [
+                    {
+                        "model_name": "test-model",
+                        "litellm_params": {"rtk_payload_compression_dict": "sha256:abc"},
+                    },
+                ]
+            }
+        )
+
+
+def test_rtk_payload_compression_dict_is_not_forwarded_as_provider_param():
+    result = get_non_default_completion_params(
+        {
+            "rtk_payload_compression": "zstd:5",
+            "rtk_payload_compression_dict": "deepseek-v1",
+            "a_provider_specific_param": 1,
+        }
+    )
+
+    assert result == {"a_provider_specific_param": 1}
+
+
+@pytest.mark.parametrize(
+    ("deployment_value", "expected"),
+    [
+        ("deepseek-v1", "deepseek-v1"),
+        (" SHA256:" + _HEX64_UPPER + " ", "sha256:" + _HEX64_LOWER),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_shaping_sets_compression_dict_metadata_and_strips_client_override(
+    deployment_value: str | None, expected: str | None
+):
+    litellm_params: dict[str, object] = {"model": "hosted_vllm/test-model", "rtk_payload_compression": "zstd:5"}
+    if deployment_value is not None:
+        litellm_params["rtk_payload_compression_dict"] = deployment_value
+    deployment: dict[str, object] = {
+        "model_name": "test-model",
+        "litellm_params": litellm_params,
+        "model_info": {},
+    }
+    kwargs: dict[str, object] = {
+        "model": "test-model",
+        "metadata": {
+            "caller": "value",
+            RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY: "sha256:" + "b" * 64,
+        },
+        "rtk_payload_compression_dict": "client-supplied",
+    }
+
+    update_kwargs_with_deployment(_shaping(), deployment, kwargs, usage=None)
+
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["caller"] == "value"
+    assert metadata.get(RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY) == expected
+    assert "rtk_payload_compression_dict" not in kwargs
+
+
+def test_shaping_ignores_compression_dict_outside_litellm_params():
+    deployment: dict[str, object] = {
+        "model_name": "test-model",
+        "litellm_params": {"model": "hosted_vllm/test-model"},
+        "model_info": {},
+        "rtk_payload_compression_dict": "deepseek-v1",
+    }
+    kwargs: dict[str, object] = {
+        "model": "test-model",
+        "metadata": {RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY: "client-supplied"},
+        "rtk_payload_compression_dict": "client-supplied",
+    }
+
+    update_kwargs_with_deployment(_shaping(), deployment, kwargs, usage=None)
+
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    assert RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY not in metadata
+    assert "rtk_payload_compression_dict" not in kwargs
+
+
+def test_compression_with_trained_dictionary_adds_header_and_roundtrips(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    monkeypatch.setenv("RTK_ZSTD_DICT_COOLDOWN_SECONDS", "60")
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json", "content-length": str(len(body))}
+
+    out_headers, out_body = compress_request_body(
+        "zstd:5",
+        headers,
+        body,
+        rtk_payload_compression_dict="deepseek-v1",
+        model_label="test-model",
+    )
+
+    assert out_headers is not None
+    assert isinstance(out_body, bytes)
+    assert out_headers["Content-Encoding"] == "zstd"
+    assert _lower_headers(out_headers)["x-rtk-zstd-dict"] == f"sha256:{sha}"
+    assert _zstd_decompress_with_dict(codec, out_body, dict_bytes) == body.encode("utf-8")
+    if hasattr(codec, "get_frame_info"):
+        assert codec.get_frame_info(out_body).dictionary_id == codec.ZstdDict(dict_bytes).dict_id
+
+    plain_headers, plain_body = compress_request_body("zstd:5", headers, body)
+    assert plain_headers is not None
+    assert isinstance(plain_body, bytes)
+    assert "x-rtk-zstd-dict" not in _lower_headers(plain_headers)
+    assert codec.decompress(plain_body) == body.encode("utf-8")
+
+
+def test_dictionary_by_sha_works_without_manifest(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path, manifest=False)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json"}
+
+    out_headers, out_body = compress_request_body(
+        "zstd",
+        headers,
+        body,
+        rtk_payload_compression_dict="sha256:" + sha.upper(),
+        model_label="test-model",
+    )
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert _lower_headers(out_headers)["x-rtk-zstd-dict"] == f"sha256:{sha}"
+    assert _zstd_decompress_with_dict(codec, out_body, dict_bytes) == body.encode("utf-8")
+
+
+def test_zstd_dict_and_digested_are_cached_per_dict_and_level(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    from litellm import rtk_payload_compression as rpc
+
+    counts = {"dicts": 0, "digested": 0}
+
+    class CountingZstdDict:
+        def __init__(self, data: bytes) -> None:
+            counts["dicts"] += 1
+            self._inner = codec.ZstdDict(data)
+
+        @property
+        def as_digested_dict(self):
+            counts["digested"] += 1
+            return self._inner.as_digested_dict
+
+    class CountingCodec:
+        ZstdDict = CountingZstdDict
+
+        @staticmethod
+        def compress(data: bytes, level: int, *, zstd_dict: object | None = None) -> bytes:
+            return codec.compress(data, level, zstd_dict=zstd_dict)
+
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: CountingCodec)
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json"}
+
+    for _ in range(3):
+        out_headers, out_body = compress_request_body(
+            "zstd:5",
+            headers,
+            body,
+            rtk_payload_compression_dict="deepseek-v1",
+        )
+        assert out_headers is not None and isinstance(out_body, bytes)
+        assert _lower_headers(out_headers)["x-rtk-zstd-dict"] == f"sha256:{sha}"
+        assert _zstd_decompress_with_dict(codec, out_body, dict_bytes) == body.encode("utf-8")
+
+    assert counts == {"dicts": 1, "digested": 1}
+
+    out_headers, out_body = compress_request_body(
+        "zstd:7",
+        headers,
+        body,
+        rtk_payload_compression_dict="deepseek-v1",
+    )
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert out_headers["Content-Encoding"] == "zstd"
+    assert counts == {"dicts": 1, "digested": 2}
+
+
+def _replace_dict_and_manifest(dir_path, name: str, dict_bytes: bytes) -> str:
+    sha = hashlib.sha256(dict_bytes).hexdigest()
+    dict_path = dir_path / f"{name}.dict"
+    dict_tmp = dir_path / f".{name}.dict.tmp"
+    dict_tmp.write_bytes(dict_bytes)
+    dict_tmp.replace(dict_path)
+    manifest_path = dir_path / "manifest.json"
+    manifest_tmp = dir_path / ".manifest.json.tmp"
+    manifest_tmp.write_text(json.dumps({"version": 1, "dicts": [{"name": name, "sha256": sha}]}))
+    manifest_tmp.replace(manifest_path)
+    return sha
+
+
+def test_dict_snapshot_loads_once_and_reuses_bytes_and_hash(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path, seed="alpha")
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    from pathlib import Path
+
+    from litellm import rtk_payload_compression as rpc
+
+    original_read_bytes = Path.read_bytes
+    original_sha256 = hashlib.sha256
+    counts = {"reads": 0, "hashes": 0}
+
+    def counting_read_bytes(self):
+        if self.parent == tmp_path:
+            counts["reads"] += 1
+        return original_read_bytes(self)
+
+    def counting_sha256(data=b"", *args, **kwargs):
+        counts["hashes"] += 1
+        return original_sha256(data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(rpc.hashlib, "sha256", counting_sha256)
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json"}
+
+    for _ in range(4):
+        out_headers, out_body = compress_request_body(
+            "zstd:5",
+            headers,
+            body,
+            rtk_payload_compression_dict="deepseek-v1",
+            model_label="test-model",
+        )
+        assert out_headers is not None and isinstance(out_body, bytes)
+        assert _lower_headers(out_headers)["x-rtk-zstd-dict"] == f"sha256:{sha}"
+        assert _zstd_decompress_with_dict(codec, out_body, dict_bytes) == body.encode("utf-8")
+
+    assert counts == {"reads": 1, "hashes": 1}
+
+
+def test_dict_snapshot_does_not_reload_after_file_replacement(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha_a, dict_bytes_a, _ = _setup_dict_dir(tmp_path, seed="alpha")
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    # The old TTL env var is no longer honored; loading is once per process.
+    monkeypatch.setenv("RTK_ZSTD_DICT_REFRESH_SECONDS", "0")
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json"}
+
+    first_headers, first_body = compress_request_body(
+        "zstd:5",
+        headers,
+        body,
+        rtk_payload_compression_dict="deepseek-v1",
+        model_label="test-model",
+    )
+    assert first_headers is not None and isinstance(first_body, bytes)
+    assert _lower_headers(first_headers)["x-rtk-zstd-dict"] == f"sha256:{sha_a}"
+    assert _zstd_decompress_with_dict(codec, first_body, dict_bytes_a) == body.encode("utf-8")
+
+    dict_bytes_b = _trained_dict(codec, seed="beta").dict_content
+    sha_b = _replace_dict_and_manifest(tmp_path, "deepseek-v1", dict_bytes_b)
+    assert sha_b != sha_a
+
+    from pathlib import Path
+
+    from litellm import rtk_payload_compression as rpc
+
+    original_read_bytes = Path.read_bytes
+    original_build_snapshot = rpc._build_snapshot
+    counts = {"reads": 0, "builds": 0}
+
+    def counting_read_bytes(self):
+        if self.parent == tmp_path:
+            counts["reads"] += 1
+        return original_read_bytes(self)
+
+    def counting_build_snapshot(dir_path):
+        counts["builds"] += 1
+        return original_build_snapshot(dir_path)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(rpc, "_build_snapshot", counting_build_snapshot)
+
+    for _ in range(3):
+        stable_headers, stable_body = compress_request_body(
+            "zstd:5",
+            headers,
+            body,
+            rtk_payload_compression_dict="deepseek-v1",
+            model_label="test-model",
+        )
+        assert stable_headers is not None and isinstance(stable_body, bytes)
+        assert _lower_headers(stable_headers)["x-rtk-zstd-dict"] == f"sha256:{sha_a}"
+        assert _zstd_decompress_with_dict(codec, stable_body, dict_bytes_a) == body.encode("utf-8")
+
+    assert counts == {"reads": 0, "builds": 0}
+
+
+def test_plain_compression_strips_client_supplied_dict_header():
+    out_headers, out_body = compress_request_body(
+        "zstd",
+        {"content-type": "application/json", "X-RTK-Zstd-Dict": "sha256:" + _HEX64_LOWER},
+        _json_body(),
+    )
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert "x-rtk-zstd-dict" not in _lower_headers(out_headers)
+    assert _decompress("zstd", out_body) == _json_body().encode("utf-8")
+
+
+def test_dict_config_ignored_with_warning_for_gzip(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json"}
+
+    with caplog.at_level(logging.WARNING):
+        first_headers, first_body = compress_request_body(
+            "gzip:6",
+            headers,
+            body,
+            rtk_payload_compression_dict="deepseek-v1",
+            model_label="test-model",
+        )
+        compress_request_body(
+            "gzip:6",
+            headers,
+            body,
+            rtk_payload_compression_dict="deepseek-v1",
+            model_label="test-model",
+        )
+
+    assert first_headers is not None and isinstance(first_body, bytes)
+    assert first_headers["Content-Encoding"] == "gzip"
+    assert "x-rtk-zstd-dict" not in _lower_headers(first_headers)
+    assert _decompress("gzip", first_body) == body.encode("utf-8")
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "ignored" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["missing_dir", "missing_file", "unknown_name", "corrupt_manifest", "corrupt_dict"],
+)
+def test_unusable_dictionary_falls_back_to_plain_zstd_with_single_warning(
+    tmp_path, monkeypatch, caplog, scenario: str
+):
+    dir_path = tmp_path / "dicts"
+    if scenario == "missing_dir":
+        dir_path = tmp_path / "does-not-exist"
+        config_value = "sha256:" + "a" * 64
+    else:
+        dir_path.mkdir()
+        if scenario == "missing_file":
+            manifest = {"version": 1, "dicts": [{"name": "deepseek-v1", "sha256": "b" * 64}]}
+            (dir_path / "manifest.json").write_text(json.dumps(manifest))
+            config_value = "deepseek-v1"
+        elif scenario == "unknown_name":
+            _setup_dict_dir(dir_path, name="other-dict")
+            config_value = "missing-name"
+        elif scenario == "corrupt_manifest":
+            _setup_dict_dir(dir_path, manifest=False)
+            (dir_path / "manifest.json").write_text("{not json")
+            config_value = "deepseek-v1"
+        else:
+            _setup_dict_dir(dir_path, corrupt_dict=True)
+            config_value = "deepseek-v1"
+
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(dir_path))
+    body = _json_body()
+    headers: dict[str, object] = {"content-type": "application/json"}
+
+    with caplog.at_level(logging.WARNING):
+        first_headers, first_body = compress_request_body(
+            "zstd:5",
+            headers,
+            body,
+            rtk_payload_compression_dict=config_value,
+            model_label="test-model",
+        )
+        second_headers, second_body = compress_request_body(
+            "zstd:5",
+            headers,
+            body,
+            rtk_payload_compression_dict=config_value,
+            model_label="test-model",
+        )
+
+    for out_headers, out_body in ((first_headers, first_body), (second_headers, second_body)):
+        assert out_headers is not None and isinstance(out_body, bytes)
+        assert out_headers["Content-Encoding"] == "zstd"
+        assert "x-rtk-zstd-dict" not in _lower_headers(out_headers)
+        assert _decompress("zstd", out_body) == body.encode("utf-8")
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "rtk_payload_compression_dict" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert config_value in warnings[0]
+
+
+def test_shaped_metadata_drives_dictionary_compression(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    body = _json_body()
+    deployment: dict[str, object] = {
+        "model_name": "test-model",
+        "litellm_params": {
+            "model": "hosted_vllm/test-model",
+            "rtk_payload_compression": "zstd:5",
+            "rtk_payload_compression_dict": "deepseek-v1",
+        },
+        "model_info": {},
+    }
+    kwargs: dict[str, object] = {"model": "test-model"}
+    update_kwargs_with_deployment(_shaping(), deployment, kwargs, usage=None)
+
+    assert isinstance(kwargs["metadata"], dict)
+    out_headers, out_body = compress_request_body_for_litellm_params(
+        {"metadata": kwargs["metadata"]},
+        {"content-type": "application/json"},
+        body,
+    )
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert _lower_headers(out_headers)["x-rtk-zstd-dict"] == f"sha256:{sha}"
+    assert _zstd_decompress_with_dict(codec, out_body, dict_bytes) == body.encode("utf-8")
+
+
+def _handler_litellm_params(model_label: str = "deepseek-group", dict_value: str = "deepseek-v1") -> dict[str, object]:
+    return {
+        "metadata": {
+            "model_group": model_label,
+            RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5",
+            RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY: dict_value,
+        }
+    }
+
+
+def _handler_body() -> dict[str, object]:
+    return {"model": "m", "messages": [{"role": "user", "content": "SECRET_PROMPT_MARKER " * 300}]}
+
+
+@pytest.mark.asyncio
+async def test_make_common_async_call_retries_plain_zstd_on_unknown_dictionary(
+    tmp_path, monkeypatch, caplog
+):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    monkeypatch.setenv("RTK_ZSTD_DICT_COOLDOWN_SECONDS", "60")
+    handler = BaseLLMHTTPHandler()
+    data = _handler_body()
+    litellm_params = _handler_litellm_params()
+    headers: dict[str, object] = {"content-type": "application/json"}
+    unknown_dict_response = _http_response(428, {"X-RTK-Error-Code": "unknown_dictionary"})
+    ok_response = _http_response(200)
+    client = Mock()
+    client.post = AsyncMock(side_effect=[unknown_dict_response, ok_response])
+    logging_obj = SimpleNamespace(litellm_call_id="call-123")
+
+    with caplog.at_level(logging.WARNING):
+        result = await handler._make_common_async_call(
+            async_httpx_client=client,
+            provider_config=_provider_config(),
+            api_base="http://upstream/v1/chat/completions",
+            headers=headers,
+            data=data,
+            timeout=5.0,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj,
+        )
+
+    assert result is ok_response
+    assert client.post.await_count == 2
+    first_kwargs = client.post.await_args_list[0].kwargs
+    second_kwargs = client.post.await_args_list[1].kwargs
+    first_headers = _lower_headers(first_kwargs["headers"])
+    second_headers = _lower_headers(second_kwargs["headers"])
+    assert first_headers["x-rtk-zstd-dict"] == f"sha256:{sha}"
+    assert "x-rtk-zstd-dict" not in second_headers
+    assert second_headers["content-encoding"] == "zstd"
+    assert json.loads(_zstd_decompress_with_dict(codec, first_kwargs["data"], dict_bytes)) == data
+    assert json.loads(codec.decompress(second_kwargs["data"])) == data
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "call-123" in logs
+    assert "deepseek-group" in logs
+    assert f"sha256:{sha}" in logs
+    assert "unknown_dictionary" in logs
+    assert "retry=success" in logs
+    assert "SECRET_PROMPT_MARKER" not in logs
+
+    cooled_client = Mock()
+    cooled_client.post = AsyncMock(return_value=_http_response(200))
+    await handler._make_common_async_call(
+        async_httpx_client=cooled_client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers=headers,
+        data=data,
+        timeout=5.0,
+        litellm_params=litellm_params,
+        logging_obj=logging_obj,
+    )
+    assert cooled_client.post.await_count == 1
+    cooled_kwargs = cooled_client.post.await_args.kwargs
+    assert "x-rtk-zstd-dict" not in _lower_headers(cooled_kwargs["headers"])
+    assert json.loads(codec.decompress(cooled_kwargs["data"])) == data
+
+
+def test_make_common_sync_call_retries_plain_zstd_on_raised_428(tmp_path, monkeypatch):
+    codec = _zstd_codec()
+    sha, dict_bytes, _ = _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    monkeypatch.setenv("RTK_ZSTD_DICT_COOLDOWN_SECONDS", "60")
+    handler = BaseLLMHTTPHandler()
+    data = _handler_body()
+    litellm_params = _handler_litellm_params(model_label="sync-group")
+    headers: dict[str, object] = {"content-type": "application/json"}
+    ok_response = _http_response(200)
+    client = Mock()
+    client.post = Mock(
+        side_effect=[
+            _http_status_error(428, {"X-RTK-Error-Code": "unknown_dictionary"}),
+            ok_response,
+        ]
+    )
+
+    result = handler._make_common_sync_call(
+        sync_httpx_client=client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers=headers,
+        data=data,
+        timeout=5.0,
+        litellm_params=litellm_params,
+        logging_obj=SimpleNamespace(litellm_call_id="sync-call-1"),
+    )
+
+    assert result is ok_response
+    assert client.post.call_count == 2
+    first_kwargs = client.post.call_args_list[0].kwargs
+    second_kwargs = client.post.call_args_list[1].kwargs
+    assert _lower_headers(first_kwargs["headers"])["x-rtk-zstd-dict"] == f"sha256:{sha}"
+    assert "x-rtk-zstd-dict" not in _lower_headers(second_kwargs["headers"])
+    assert json.loads(_zstd_decompress_with_dict(codec, first_kwargs["data"], dict_bytes)) == data
+    assert json.loads(codec.decompress(second_kwargs["data"])) == data
+
+
+@pytest.mark.asyncio
+async def test_make_common_async_call_does_not_retry_400_invalid_dictionary_header(tmp_path, monkeypatch):
+    _zstd_codec()
+    _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    handler = BaseLLMHTTPHandler()
+    data = _handler_body()
+    litellm_params = _handler_litellm_params(model_label="invalid-header-group")
+    bad_response = _http_response(400, {"X-RTK-Error-Code": "invalid_dictionary_header"})
+    client = Mock()
+    client.post = AsyncMock(return_value=bad_response)
+
+    result = await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        data=data,
+        timeout=5.0,
+        litellm_params=litellm_params,
+        logging_obj=Mock(),
+    )
+
+    assert result is bad_response
+    assert client.post.await_count == 1
+
+    next_client = Mock()
+    next_client.post = AsyncMock(return_value=_http_response(200))
+    await handler._make_common_async_call(
+        async_httpx_client=next_client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        data=data,
+        timeout=5.0,
+        litellm_params=litellm_params,
+        logging_obj=Mock(),
+    )
+    assert next_client.post.await_count == 1
+    assert "x-rtk-zstd-dict" in _lower_headers(next_client.post.await_args.kwargs["headers"])
+
+
+@pytest.mark.asyncio
+async def test_make_common_async_call_428_without_unknown_code_is_not_retried(tmp_path, monkeypatch):
+    _zstd_codec()
+    _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    handler = BaseLLMHTTPHandler()
+    client = Mock()
+    response = _http_response(428, {"X-RTK-Error-Code": "other_reason"})
+    client.post = AsyncMock(return_value=response)
+
+    result = await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        data=_handler_body(),
+        timeout=5.0,
+        litellm_params=_handler_litellm_params(model_label="other-428-group"),
+        logging_obj=Mock(),
+    )
+
+    assert result is response
+    assert client.post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_make_common_async_call_fallback_retry_failure_counts_and_propagates(
+    tmp_path, monkeypatch, caplog
+):
+    pytest.importorskip("prometheus_client")
+    _zstd_codec()
+    _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    monkeypatch.setenv("RTK_ZSTD_DICT_COOLDOWN_SECONDS", "60")
+    handler = BaseLLMHTTPHandler()
+    model_label = "failure-group"
+    data = _handler_body()
+    litellm_params = _handler_litellm_params(model_label=model_label)
+    client = Mock()
+    client.post = AsyncMock(
+        side_effect=[
+            _http_response(428, {"X-RTK-Error-Code": "unknown_dictionary"}),
+            _http_status_error(500),
+        ]
+    )
+    failure_before = _metric_sample(
+        "litellm_rtk_zstd_dict_fallback_retry_failure_total", {"model": model_label}
+    )
+    success_before = _metric_sample(
+        "litellm_rtk_zstd_dict_fallback_retry_success_total", {"model": model_label}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError):
+            await handler._make_common_async_call(
+                async_httpx_client=client,
+                provider_config=_provider_config(),
+                api_base="http://upstream/v1/chat/completions",
+                headers={"content-type": "application/json"},
+                data=data,
+                timeout=5.0,
+                litellm_params=litellm_params,
+                logging_obj=SimpleNamespace(litellm_call_id="call-failure"),
+            )
+
+    assert client.post.await_count == 2
+    assert (
+        _metric_sample("litellm_rtk_zstd_dict_fallback_retry_failure_total", {"model": model_label})
+        == failure_before + 1
+    )
+    assert (
+        _metric_sample("litellm_rtk_zstd_dict_fallback_retry_success_total", {"model": model_label})
+        == success_before
+    )
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "call-failure" in logs
+    assert "retry=failure" in logs
+
+
+@pytest.mark.asyncio
+async def test_handler_428_fallback_metrics_and_cooldown_skip(tmp_path, monkeypatch):
+    pytest.importorskip("prometheus_client")
+    codec = _zstd_codec()
+    _setup_dict_dir(tmp_path)
+    monkeypatch.setenv("RTK_ZSTD_DICT_DIR", str(tmp_path))
+    monkeypatch.setenv("RTK_ZSTD_DICT_COOLDOWN_SECONDS", "60")
+    handler = BaseLLMHTTPHandler()
+    model_label = "metrics-group"
+    data = _handler_body()
+    litellm_params = _handler_litellm_params(model_label=model_label)
+    headers: dict[str, object] = {"content-type": "application/json"}
+    client = Mock()
+    client.post = AsyncMock(
+        side_effect=[
+            _http_response(428, {"X-RTK-Error-Code": "unknown_dictionary"}),
+            _http_response(200),
+        ]
+    )
+    request_dict_before = _metric_sample(
+        "litellm_rtk_zstd_dict_requests_total", {"model": model_label, "mode": "dict"}
+    )
+    request_plain_before = _metric_sample(
+        "litellm_rtk_zstd_dict_requests_total", {"model": model_label, "mode": "plain"}
+    )
+    fallback_before = _metric_sample(
+        "litellm_rtk_zstd_dict_fallback_total",
+        {"model": model_label, "reason": "unknown_dictionary"},
+    )
+    retry_success_before = _metric_sample(
+        "litellm_rtk_zstd_dict_fallback_retry_success_total", {"model": model_label}
+    )
+    cooldown_before = _metric_sample(
+        "litellm_rtk_zstd_dict_cooldown_skips_total", {"model": model_label}
+    )
+
+    await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers=headers,
+        data=data,
+        timeout=5.0,
+        litellm_params=litellm_params,
+        logging_obj=Mock(),
+    )
+
+    assert (
+        _metric_sample("litellm_rtk_zstd_dict_requests_total", {"model": model_label, "mode": "dict"})
+        == request_dict_before + 1
+    )
+    assert (
+        _metric_sample("litellm_rtk_zstd_dict_requests_total", {"model": model_label, "mode": "plain"})
+        == request_plain_before + 1
+    )
+    assert (
+        _metric_sample(
+            "litellm_rtk_zstd_dict_fallback_total",
+            {"model": model_label, "reason": "unknown_dictionary"},
+        )
+        == fallback_before + 1
+    )
+    assert (
+        _metric_sample(
+            "litellm_rtk_zstd_dict_fallback_retry_success_total", {"model": model_label}
+        )
+        == retry_success_before + 1
+    )
+
+    cooled_client = Mock()
+    cooled_client.post = AsyncMock(return_value=_http_response(200))
+    await handler._make_common_async_call(
+        async_httpx_client=cooled_client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers=headers,
+        data=data,
+        timeout=5.0,
+        litellm_params=litellm_params,
+        logging_obj=Mock(),
+    )
+
+    assert (
+        _metric_sample(
+            "litellm_rtk_zstd_dict_cooldown_skips_total", {"model": model_label}
+        )
+        == cooldown_before + 1
+    )
+    assert (
+        _metric_sample("litellm_rtk_zstd_dict_requests_total", {"model": model_label, "mode": "plain"})
+        == request_plain_before + 2
+    )
+    cooled_headers = _lower_headers(cooled_client.post.await_args.kwargs["headers"])
+    assert "x-rtk-zstd-dict" not in cooled_headers
+    assert json.loads(codec.decompress(cooled_client.post.await_args.kwargs["data"])) == data

@@ -8,23 +8,139 @@ A deployment configures ``rtk_payload_compression`` inside ``litellm_params``:
       rtk_payload_compression: zstd:5
       rtk_payload_compression: gzip        # level 1
       rtk_payload_compression: gzip:6
+      rtk_payload_compression_dict: deepseek-v1
+      rtk_payload_compression_dict: sha256:<64 hex>
 
-The router's deployment shaping copies the normalized setting into request
-metadata under ``RTK_PAYLOAD_COMPRESSION_METADATA_KEY`` and the common HTTP call
-handlers compress the JSON request body with it before posting.
+The router's deployment shaping copies the normalized settings into request
+metadata under ``RTK_PAYLOAD_COMPRESSION_METADATA_KEY`` and
+``RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY`` and the common HTTP call handlers
+compress the JSON request body with them before posting.
 """
 
 import gzip
+import hashlib
 import importlib
-from collections.abc import Mapping
+import json
+import math
+import os
+import re
+import stat
+import threading
+import time
+from collections.abc import Iterable, Mapping, MutableMapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias, cast
 
+import httpx
 from pydantic import BeforeValidator
 
 RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS: Final[Mapping[str, int]] = {"gzip": 1, "zstd": 3}
 RTK_PAYLOAD_COMPRESSION_LEVEL_RANGES: Final[Mapping[str, tuple[int, int]]] = {"gzip": (0, 9), "zstd": (1, 22)}
 RTK_PAYLOAD_COMPRESSION_METADATA_KEY: Final = "_rtk_payload_compression"
+RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY: Final = "_rtk_payload_compression_dict"
 _RTK_PAYLOAD_COMPRESSION_MIN_BYTES: Final = 1024
+
+RTK_ZSTD_DICT_HEADER: Final = "x-rtk-zstd-dict"
+RTK_ERROR_CODE_HEADER: Final = "X-RTK-Error-Code"
+RTK_ERROR_UNKNOWN_DICTIONARY: Final = "unknown_dictionary"
+RTK_ZSTD_DICT_DIR_ENV: Final = "RTK_ZSTD_DICT_DIR"
+RTK_ZSTD_DICT_DEFAULT_DIR: Final = "/etc/rtk-zstd"
+RTK_ZSTD_DICT_COOLDOWN_SECONDS_ENV: Final = "RTK_ZSTD_DICT_COOLDOWN_SECONDS"
+RTK_ZSTD_DICT_DEFAULT_COOLDOWN_SECONDS: Final = 60.0
+_HEX64_RE: Final = re.compile(r"^[0-9a-f]{64}$")
+_HEADER_NO_DICT_VALUES: Final = frozenset({"", "none"})
+_CONFIG_NO_DICT_VALUES: Final = frozenset({"", "none", "null"})
+
+
+def _normalize_sha256_value(value: str) -> str | None:
+    text = value.strip().lower()
+    if text.startswith("sha256:"):
+        hex_part = text[len("sha256:") :]
+        if not _HEX64_RE.fullmatch(hex_part):
+            raise ValueError(f"sha256 dictionary reference must have 64 hex characters, got {value!r}")
+        return f"sha256:{hex_part}"
+    if _HEX64_RE.fullmatch(text):
+        return f"sha256:{text}"
+    return None
+
+
+def normalize_rtk_payload_compression_dict(value: object) -> str | None:
+    """Normalize ``rtk_payload_compression_dict`` to ``None``, a dictionary name, or ``sha256:<hex>``."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"rtk_payload_compression_dict must be a string or null, got {value!r}")
+    stripped = value.strip()
+    if stripped.lower() in _CONFIG_NO_DICT_VALUES:
+        return None
+    sha = _normalize_sha256_value(stripped)
+    if sha is not None:
+        return sha
+    return stripped
+
+
+def parse_rtk_payload_compression_dict(value: object) -> str | None:
+    return normalize_rtk_payload_compression_dict(value)
+
+
+def parse_rtk_zstd_dict_header(value: object) -> str | None:
+    """Parse a ``x-rtk-zstd-dict`` header value into ``None`` or normalized ``sha256:<hex>``."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"x-rtk-zstd-dict must be a string, got {value!r}")
+    stripped = value.strip()
+    if stripped.lower() in _HEADER_NO_DICT_VALUES:
+        return None
+    sha = _normalize_sha256_value(stripped)
+    if sha is None:
+        raise ValueError(f"x-rtk-zstd-dict must be empty, 'none', or a sha256 dictionary reference, got {value!r}")
+    return sha
+
+
+RtkPayloadCompressionDict: TypeAlias = Annotated[
+    str | None, BeforeValidator(normalize_rtk_payload_compression_dict)
+]
+
+
+def normalize_rtk_payload_compression_litellm_params(value: object) -> object:
+    """Normalize RTK compression fields inside ``ModelParams.litellm_params``."""
+    if not isinstance(value, Mapping):
+        return value
+    mapping = cast(Mapping[str, object], value)
+    updates: dict[str, object] = {}
+    if "rtk_payload_compression" in mapping:
+        updates["rtk_payload_compression"] = normalize_rtk_payload_compression(mapping["rtk_payload_compression"])
+    if "rtk_payload_compression_dict" in mapping:
+        updates["rtk_payload_compression_dict"] = normalize_rtk_payload_compression_dict(
+            mapping["rtk_payload_compression_dict"]
+        )
+    if not updates:
+        return value
+    return {**mapping, **updates}
+
+
+def apply_rtk_payload_compression_to_metadata(
+    deployment_params: Mapping[str, object],
+    metadata: MutableMapping[str, object],
+    kwargs: MutableMapping[str, object],
+) -> None:
+    """Move RTK compression settings from deployment params into request metadata."""
+    kwargs.pop("rtk_payload_compression", None)
+    compression = normalize_rtk_payload_compression(deployment_params.get("rtk_payload_compression"))
+    if compression is None:
+        metadata.pop(RTK_PAYLOAD_COMPRESSION_METADATA_KEY, None)
+    else:
+        metadata[RTK_PAYLOAD_COMPRESSION_METADATA_KEY] = compression
+
+    kwargs.pop("rtk_payload_compression_dict", None)
+    compression_dict = normalize_rtk_payload_compression_dict(deployment_params.get("rtk_payload_compression_dict"))
+    if compression_dict is None:
+        metadata.pop(RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY, None)
+    else:
+        metadata[RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY] = compression_dict
 
 
 def parse_rtk_payload_compression(value: object) -> tuple[str, int] | None:
@@ -80,8 +196,19 @@ def _parse_setting(value: object) -> tuple[str, int] | None:
         return None
 
 
+class _ZstdDictLike(Protocol):
+    @property
+    def as_digested_dict(self) -> object: ...
+
+
+class _ZstdDictClass(Protocol):
+    def __call__(self, data: bytes) -> _ZstdDictLike: ...
+
+
 class _ZstdCodec(Protocol):
-    def compress(self, data: bytes, level: int) -> bytes: ...
+    ZstdDict: _ZstdDictClass
+
+    def compress(self, data: bytes, level: int, *, zstd_dict: object | None = None) -> bytes: ...
 
 
 def _load_zstd_codec() -> _ZstdCodec:
@@ -92,8 +219,8 @@ def _load_zstd_codec() -> _ZstdCodec:
     return cast(_ZstdCodec, module)
 
 
-def _compress_zstd(raw: bytes, level: int) -> bytes:
-    return _load_zstd_codec().compress(raw, level)
+def _compress_zstd(raw: bytes, level: int, codec: _ZstdCodec | None = None) -> bytes:
+    return (codec or _load_zstd_codec()).compress(raw, level)
 
 
 def _log_fallback(message: str, *args: object) -> None:
@@ -108,62 +235,985 @@ def _log_compressed(mode: str, raw_size: int, compressed_size: int) -> None:
     verbose_logger.debug("compressed request body with %s: %d -> %d bytes", mode, raw_size, compressed_size)
 
 
-def compress_request_body(
+_warned_lock: Final = threading.Lock()
+_warned_keys: set[tuple[object, ...]] = set()
+
+
+def _warn_once(key: tuple[object, ...], message: str, *args: object) -> None:
+    with _warned_lock:
+        if key in _warned_keys:
+            return
+        _warned_keys.add(key)
+    _log_fallback(message, *args)
+
+
+_cooldown_lock: Final = threading.Lock()
+_cooldowns: dict[tuple[str, str], float] = {}
+
+
+def _cooldown_seconds() -> float:
+    raw = os.environ.get(RTK_ZSTD_DICT_COOLDOWN_SECONDS_ENV)
+    if raw is None or not raw.strip():
+        return RTK_ZSTD_DICT_DEFAULT_COOLDOWN_SECONDS
+    try:
+        seconds = float(raw)
+    except ValueError:
+        _warn_once(
+            ("cooldown-seconds", raw),
+            "Ignoring invalid %s=%r; using %s seconds",
+            RTK_ZSTD_DICT_COOLDOWN_SECONDS_ENV,
+            raw,
+            RTK_ZSTD_DICT_DEFAULT_COOLDOWN_SECONDS,
+        )
+        return RTK_ZSTD_DICT_DEFAULT_COOLDOWN_SECONDS
+    if not math.isfinite(seconds) or seconds < 0:
+        _warn_once(
+            ("cooldown-seconds", raw),
+            "Ignoring invalid %s=%r; using %s seconds",
+            RTK_ZSTD_DICT_COOLDOWN_SECONDS_ENV,
+            raw,
+            RTK_ZSTD_DICT_DEFAULT_COOLDOWN_SECONDS,
+        )
+        return RTK_ZSTD_DICT_DEFAULT_COOLDOWN_SECONDS
+    return seconds
+
+
+def is_zstd_dict_cooling_down(dict_sha: str, model_label: str) -> bool:
+    key = (dict_sha, model_label)
+    now = time.monotonic()
+    with _cooldown_lock:
+        expires_at = _cooldowns.get(key)
+        if expires_at is None:
+            return False
+        if expires_at <= now:
+            del _cooldowns[key]
+            return False
+        return True
+
+
+def mark_zstd_dict_cooling_down(dict_sha: str, model_label: str) -> None:
+    seconds = _cooldown_seconds()
+    key = (dict_sha, model_label)
+    with _cooldown_lock:
+        if seconds <= 0:
+            _cooldowns.pop(key, None)
+        else:
+            _cooldowns[key] = time.monotonic() + seconds
+
+
+class _CounterMetric(Protocol):
+    def labels(self, *labelvalues: str, **labelkwargs: str) -> "_CounterMetric": ...
+    def inc(self, amount: float = 1) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _RtkDictMetrics:
+    requests: _CounterMetric
+    fallback: _CounterMetric
+    retry_success: _CounterMetric
+    retry_failure: _CounterMetric
+    cooldown_skips: _CounterMetric
+
+
+_metrics_lock: Final = threading.Lock()
+_metrics_ready: bool = False
+_metrics: _RtkDictMetrics | None = None
+
+
+def _get_metrics() -> _RtkDictMetrics | None:
+    global _metrics_ready, _metrics
+    if _metrics_ready:
+        return _metrics
+    with _metrics_lock:
+        if _metrics_ready:
+            return _metrics
+        _metrics_ready = True
+        try:
+            from prometheus_client import REGISTRY, Counter
+        except Exception:
+            _metrics = None
+            return None
+        try:
+            names_to_collectors: Mapping[str, object] = cast(
+                Mapping[str, object], getattr(REGISTRY, "_names_to_collectors", {})
+            )
+
+            def _counter(name: str, documentation: str, labelnames: tuple[str, ...]) -> _CounterMetric:
+                base_name = name.removesuffix("_total")
+                existing = names_to_collectors.get(base_name) or names_to_collectors.get(name)
+                if existing is not None:
+                    return cast(_CounterMetric, existing)
+                try:
+                    return cast(_CounterMetric, Counter(name, documentation, labelnames=labelnames))
+                except ValueError:
+                    existing = names_to_collectors.get(base_name) or names_to_collectors.get(name)
+                    if existing is None:
+                        raise
+                    return cast(_CounterMetric, existing)
+
+            _metrics = _RtkDictMetrics(
+                requests=_counter(
+                    "litellm_rtk_zstd_dict_requests_total",
+                    "Requests compressed by the RTK zstd dictionary path",
+                    ("model", "mode"),
+                ),
+                fallback=_counter(
+                    "litellm_rtk_zstd_dict_fallback_total",
+                    "RTK zstd dictionary fallbacks to plain zstd",
+                    ("model", "reason"),
+                ),
+                retry_success=_counter(
+                    "litellm_rtk_zstd_dict_fallback_retry_success_total",
+                    "RTK zstd dictionary fallback retries that succeeded",
+                    ("model",),
+                ),
+                retry_failure=_counter(
+                    "litellm_rtk_zstd_dict_fallback_retry_failure_total",
+                    "RTK zstd dictionary fallback retries that failed",
+                    ("model",),
+                ),
+                cooldown_skips=_counter(
+                    "litellm_rtk_zstd_dict_cooldown_skips_total",
+                    "Requests that skipped the zstd dictionary while it was cooling down",
+                    ("model",),
+                ),
+            )
+        except Exception:
+            _metrics = None
+        return _metrics
+
+
+def _inc_metric(metric_name: str, labels: tuple[str, ...]) -> None:
+    metrics = _get_metrics()
+    if metrics is None:
+        return
+    try:
+        cast(_CounterMetric, getattr(metrics, metric_name)).labels(*labels).inc()
+    except Exception:
+        return
+
+
+def record_zstd_dict_fallback(dict_sha: str, model_label: str, *, reason: str = "unknown_dictionary") -> None:
+    _inc_metric("fallback", (model_label, reason))
+    mark_zstd_dict_cooling_down(dict_sha, model_label)
+
+
+def record_zstd_dict_fallback_retry_result(model_label: str, *, success: bool) -> None:
+    _inc_metric("retry_success" if success else "retry_failure", (model_label,))
+
+
+def log_zstd_dict_fallback(
+    *,
+    model: str,
+    dict_sha: str,
+    reason: str,
+    retry_result: str,
+    call_id: str | None = None,
+) -> None:
+    _log_fallback(
+        "rtk zstd dict fallback: call_id=%s model=%s dict_sha=%s reason=%s retry=%s",
+        call_id or "unknown",
+        model,
+        dict_sha,
+        reason,
+        retry_result,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _DictDirSnapshot:
+    sha_to_bytes: Mapping[str, bytes]
+    name_to_sha: Mapping[str, str]
+    manifest_error: str | None
+    dir_error: str | None
+
+
+_snapshot_lock: Final = threading.Lock()
+_snapshots: dict[str, _DictDirSnapshot] = {}
+
+
+def _dict_dir() -> Path:
+    raw = os.environ.get(RTK_ZSTD_DICT_DIR_ENV)
+    if raw is None or not raw.strip():
+        return Path(RTK_ZSTD_DICT_DEFAULT_DIR)
+    return Path(raw.strip())
+
+
+def _validate_manifest(raw: object) -> Mapping[str, str]:
+    if not isinstance(raw, Mapping):
+        raise ValueError("manifest root must be an object")
+    manifest = cast(Mapping[str, object], raw)
+    version = manifest.get("version")
+    if type(version) is not int or version != 1:
+        raise ValueError("manifest version must be 1")
+    raw_items = manifest.get("dicts")
+    if not isinstance(raw_items, list):
+        raise ValueError("manifest dicts must be a list")
+    resolved: dict[str, str] = {}
+    for raw_item in cast(list[object], raw_items):
+        if not isinstance(raw_item, Mapping):
+            raise ValueError("manifest dict entry must be an object")
+        item = cast(Mapping[str, object], raw_item)
+        name = item.get("name")
+        sha_value = item.get("sha256")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("manifest dict entry needs a name")
+        if not isinstance(sha_value, str):
+            raise ValueError("manifest dict entry needs a sha256 string")
+        sha = _normalize_sha256_value(sha_value)
+        if sha is None:
+            raise ValueError("manifest dict sha256 is invalid")
+        resolved[name.strip()] = sha
+    return MappingProxyType(resolved)
+
+
+def _build_snapshot(dir_path: Path) -> _DictDirSnapshot:
+    try:
+        with os.scandir(dir_path) as entries:
+            names = sorted(entry.name for entry in entries)
+    except OSError:
+        return _DictDirSnapshot(
+            MappingProxyType({}),
+            MappingProxyType({}),
+            None,
+            "not accessible",
+        )
+    sha_to_bytes: dict[str, bytes] = {}
+    manifest_path: Path | None = None
+    for name in names:
+        if name == "manifest.json":
+            path = dir_path / name
+            try:
+                entry_stat = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(entry_stat.st_mode):
+                manifest_path = path
+            continue
+        if not name.endswith(".dict"):
+            continue
+        path = dir_path / name
+        try:
+            entry_stat = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(entry_stat.st_mode):
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        sha = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        sha_to_bytes.setdefault(sha, data)
+    name_to_sha: Mapping[str, str] = MappingProxyType({})
+    manifest_error: str | None = None
+    if manifest_path is not None:
+        try:
+            raw_manifest = cast(object, json.loads(manifest_path.read_text(encoding="utf-8")))
+            name_to_sha = _validate_manifest(raw_manifest)
+        except Exception as exc:
+            manifest_error = f"manifest is invalid ({type(exc).__name__})"
+            name_to_sha = MappingProxyType({})
+    return _DictDirSnapshot(
+        MappingProxyType(sha_to_bytes),
+        name_to_sha,
+        manifest_error,
+        None,
+    )
+
+
+def _get_snapshot(dir_path: Path) -> _DictDirSnapshot:
+    """Load the dictionary directory once per process and cache it forever."""
+    cache_key = str(dir_path)
+    with _snapshot_lock:
+        cached = _snapshots.get(cache_key)
+        if cached is not None:
+            return cached
+        snapshot = _build_snapshot(dir_path)
+        _snapshots[cache_key] = snapshot
+        return snapshot
+
+
+_dict_cache_lock: Final = threading.Lock()
+_zstd_dict_cache: dict[str, object] = {}
+_zstd_digested_cache: dict[tuple[str, int], object] = {}
+_zstd_dict_failures: dict[str, str] = {}
+
+
+def _resolve_zstd_dict_bytes(setting: str, dir_path: Path) -> tuple[str, bytes] | None:
+    snapshot = _get_snapshot(dir_path)
+    warn_key = ("dict-resolve", str(dir_path), setting)
+    if snapshot.dir_error is not None:
+        _warn_once(
+            warn_key,
+            "rtk_payload_compression_dict=%s cannot be used because %s (%s); using plain zstd",
+            setting,
+            dir_path,
+            snapshot.dir_error,
+        )
+        return None
+    if setting.startswith("sha256:"):
+        sha = setting
+    else:
+        if snapshot.manifest_error is not None:
+            _warn_once(
+                warn_key,
+                "rtk_payload_compression_dict=%s cannot be resolved because %s; using plain zstd",
+                setting,
+                snapshot.manifest_error,
+            )
+            return None
+        resolved_sha = snapshot.name_to_sha.get(setting)
+        if resolved_sha is None:
+            _warn_once(
+                warn_key,
+                "rtk_payload_compression_dict=%s is not listed in manifest.json; using plain zstd",
+                setting,
+            )
+            return None
+        sha = resolved_sha
+    data = snapshot.sha_to_bytes.get(sha)
+    if data is None:
+        _warn_once(
+            warn_key,
+            "rtk_payload_compression_dict=%s has no matching .dict file in %s; using plain zstd",
+            setting,
+            dir_path,
+        )
+        return None
+    return sha, data
+
+
+def _get_digested_dict(
+    codec: _ZstdCodec,
+    sha: str,
+    data: bytes,
+    level: int,
+) -> tuple[object | None, str | None]:
+    cache_key = (sha, level)
+    with _dict_cache_lock:
+        failure = _zstd_dict_failures.get(sha)
+        if failure is not None:
+            return None, failure
+        digested = _zstd_digested_cache.get(cache_key)
+        if digested is not None:
+            return digested, None
+        zstd_dict = _zstd_dict_cache.get(sha)
+        if zstd_dict is None:
+            try:
+                zstd_dict = codec.ZstdDict(data)
+            except Exception as exc:
+                reason = f"dictionary data is invalid ({type(exc).__name__})"
+                _zstd_dict_failures[sha] = reason
+                return None, reason
+            _zstd_dict_cache[sha] = zstd_dict
+        try:
+            digested = cast(_ZstdDictLike, zstd_dict).as_digested_dict
+        except Exception as exc:
+            reason = f"dictionary could not be digested ({type(exc).__name__})"
+            _zstd_dict_failures[sha] = reason
+            return None, reason
+        _zstd_digested_cache[cache_key] = digested
+        return digested, None
+
+
+def _cache_dict_failure(sha: str, reason: str) -> None:
+    with _dict_cache_lock:
+        _zstd_dict_failures[sha] = reason
+
+
+def _compress_zstd_payload(
+    codec: _ZstdCodec,
+    raw: bytes,
+    level: int,
+    dict_setting: str | None,
+    model_label: str,
+) -> tuple[bytes, str | None]:
+    if dict_setting is not None:
+        dir_path = _dict_dir()
+        resolved = _resolve_zstd_dict_bytes(dict_setting, dir_path)
+        if resolved is not None:
+            sha, dict_bytes = resolved
+            if is_zstd_dict_cooling_down(sha, model_label):
+                _inc_metric("cooldown_skips", (model_label,))
+            else:
+                digested, failure = _get_digested_dict(codec, sha, dict_bytes, level)
+                if digested is None:
+                    _warn_once(
+                        ("dict-resolve", str(dir_path), dict_setting),
+                        "rtk_payload_compression_dict=%s cannot be used (%s); using plain zstd",
+                        dict_setting,
+                        failure or "dictionary is unusable",
+                    )
+                else:
+                    try:
+                        return codec.compress(raw, level, zstd_dict=digested), sha
+                    except Exception as exc:
+                        reason = f"dictionary compression failed ({type(exc).__name__})"
+                        _cache_dict_failure(sha, reason)
+                        _warn_once(
+                            ("dict-resolve", str(dir_path), dict_setting),
+                            "rtk_payload_compression_dict=%s cannot be used (%s); using plain zstd",
+                            dict_setting,
+                            reason,
+                        )
+    return _compress_zstd(raw, level, codec), None
+
+
+def _build_compressed_headers(
+    header_items: list[tuple[str, str]],
+    encoding: str,
+    dict_sha: str | None,
+) -> dict[str, object]:
+    new_headers: dict[str, object] = {
+        key: value
+        for key, value in header_items
+        if key.lower() not in ("content-length", "transfer-encoding", "x-rtk-zstd-dict")
+    }
+    new_headers["Content-Encoding"] = encoding
+    if dict_sha is not None:
+        new_headers[RTK_ZSTD_DICT_HEADER] = dict_sha
+    return new_headers
+
+
+@dataclass(frozen=True, slots=True)
+class RtkPayloadCompressionResult:
+    headers: dict[str, object] | None
+    content: str | bytes | None
+    encoding: str | None = None
+    dict_sha: str | None = None
+
+
+def compress_request_body_result(
     rtk_payload_compression: object,
+    rtk_payload_compression_dict: object,
     headers: dict[str, object] | None,
     content: str | bytes | None,
-) -> tuple[dict[str, object] | None, str | bytes | None]:
+    *,
+    force_plain: bool = False,
+    model_label: str = "unknown",
+) -> RtkPayloadCompressionResult:
     setting = _parse_setting(rtk_payload_compression)
     if setting is None or content is None:
-        return headers, content
+        return RtkPayloadCompressionResult(headers, content)
     mode, level = setting
+    invalid_dict_setting = False
+    dict_setting: str | None = None
+    try:
+        dict_setting = normalize_rtk_payload_compression_dict(rtk_payload_compression_dict)
+    except ValueError as exc:
+        invalid_dict_setting = True
+        _warn_once(
+            ("invalid-dict", repr(rtk_payload_compression_dict)),
+            "Ignoring invalid %s; using plain zstd",
+            exc,
+        )
+    dict_requested = dict_setting is not None or invalid_dict_setting
+    effective_dict_setting: str | None = None
+    if not force_plain and dict_setting is not None:
+        if mode != "zstd":
+            _warn_once(
+                ("gzip-dict", dict_setting),
+                "rtk_payload_compression_dict=%s ignored because rtk_payload_compression uses gzip",
+                dict_setting,
+            )
+        else:
+            effective_dict_setting = dict_setting
     header_items: list[tuple[str, str]] = []
     if headers is not None:
         header_items = [(str(key), str(value)) for key, value in headers.items()]
     lowered = {key.lower(): value for key, value in header_items}
     if "content-encoding" in lowered:
-        return headers, content
+        return RtkPayloadCompressionResult(headers, content)
     if "json" not in lowered.get("content-type", "").lower():
-        return headers, content
+        return RtkPayloadCompressionResult(headers, content)
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     if len(raw) < _RTK_PAYLOAD_COMPRESSION_MIN_BYTES:
-        return headers, content
-    try:
-        if mode == "zstd":
-            compressed = _compress_zstd(raw, level)
-        else:
-            compressed = gzip.compress(raw, compresslevel=level, mtime=0)
-    except Exception as exc:  # noqa: BLE001 - zstd backend may be absent
-        if mode == "zstd":
+        return RtkPayloadCompressionResult(headers, content)
+
+    encoding = mode
+    compressed: bytes | None = None
+    dict_sha: str | None = None
+    if mode == "zstd":
+        try:
+            codec = _load_zstd_codec()
+            compressed, dict_sha = _compress_zstd_payload(
+                codec,
+                raw,
+                level,
+                None if force_plain else effective_dict_setting,
+                model_label,
+            )
+        except Exception as exc:
             _log_fallback("rtk_payload_compression=zstd unavailable (%s); falling back to gzip", exc)
-            mode = "gzip"
-            compressed = gzip.compress(raw, compresslevel=RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS["gzip"], mtime=0)
-        else:
+            encoding = "gzip"
+            dict_sha = None
+            try:
+                compressed = gzip.compress(raw, compresslevel=RTK_PAYLOAD_COMPRESSION_DEFAULT_LEVELS["gzip"], mtime=0)
+            except Exception as gzip_exc:
+                _log_fallback("rtk_payload_compression=gzip failed (%s); sending uncompressed", gzip_exc)
+                return RtkPayloadCompressionResult(headers, content)
+    else:
+        try:
+            compressed = gzip.compress(raw, compresslevel=level, mtime=0)
+        except Exception as exc:
             _log_fallback("rtk_payload_compression=%s failed (%s); sending uncompressed", mode, exc)
-            return headers, content
+            return RtkPayloadCompressionResult(headers, content)
     if len(compressed) >= len(raw):
-        return headers, content
-    new_headers: dict[str, object] = {
-        key: value for key, value in header_items if key.lower() not in ("content-length", "transfer-encoding")
-    }
-    new_headers["Content-Encoding"] = mode
-    _log_compressed(mode, len(raw), len(compressed))
-    return new_headers, compressed
+        return RtkPayloadCompressionResult(headers, content)
+    new_headers = _build_compressed_headers(header_items, encoding, dict_sha)
+    if encoding == "zstd" and mode == "zstd" and dict_requested:
+        _inc_metric("requests", (model_label, "dict" if dict_sha is not None else "plain"))
+    _log_compressed(encoding, len(raw), len(compressed))
+    return RtkPayloadCompressionResult(new_headers, compressed, encoding=encoding, dict_sha=dict_sha)
+
+
+def compress_request_body(
+    rtk_payload_compression: object,
+    headers: dict[str, object] | None,
+    content: str | bytes | None,
+    *,
+    rtk_payload_compression_dict: object = None,
+    force_plain: bool = False,
+    model_label: str = "unknown",
+) -> tuple[dict[str, object] | None, str | bytes | None]:
+    result = compress_request_body_result(
+        rtk_payload_compression,
+        rtk_payload_compression_dict,
+        headers,
+        content,
+        force_plain=force_plain,
+        model_label=model_label,
+    )
+    return result.headers, result.content
+
+
+def _metadata_value_from_litellm_params(litellm_params: Mapping[str, object], key: str) -> object:
+    for bucket_name in ("metadata", "litellm_metadata"):
+        bucket = litellm_params.get(bucket_name)
+        if isinstance(bucket, Mapping) and key in bucket:
+            return cast(Mapping[str, object], bucket).get(key)
+    return None
 
 
 def _setting_from_litellm_params(litellm_params: Mapping[str, object] | None) -> object:
     if not isinstance(litellm_params, Mapping):
         return None
-    for key in ("metadata", "litellm_metadata"):
-        bucket = litellm_params.get(key)
-        if isinstance(bucket, Mapping) and RTK_PAYLOAD_COMPRESSION_METADATA_KEY in bucket:
-            return cast(Mapping[str, object], bucket).get(RTK_PAYLOAD_COMPRESSION_METADATA_KEY)
-    return None
+    return _metadata_value_from_litellm_params(litellm_params, RTK_PAYLOAD_COMPRESSION_METADATA_KEY)
+
+
+def _metadata_buckets(litellm_params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    buckets: list[Mapping[str, object]] = []
+    for bucket_name in ("metadata", "litellm_metadata"):
+        bucket = litellm_params.get(bucket_name)
+        if isinstance(bucket, Mapping):
+            buckets.append(cast(Mapping[str, object], bucket))
+    return tuple(buckets)
+
+
+def model_label_from_litellm_params(litellm_params: Mapping[str, object] | None) -> str:
+    if not isinstance(litellm_params, Mapping):
+        return "unknown"
+    metadata_buckets = _metadata_buckets(litellm_params)
+    for bucket in metadata_buckets:
+        model_group = bucket.get("model_group")
+        if isinstance(model_group, str) and model_group:
+            return model_group
+    for bucket in metadata_buckets:
+        deployment_model_name = bucket.get("deployment_model_name")
+        if isinstance(deployment_model_name, str) and deployment_model_name:
+            return deployment_model_name
+    for key in ("model", "model_name"):
+        value = litellm_params.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return "unknown"
+
+
+def compress_request_body_result_for_litellm_params(
+    litellm_params: Mapping[str, object] | None,
+    headers: dict[str, object] | None,
+    content: str | bytes | None,
+    *,
+    force_plain: bool = False,
+    model_label: str | None = None,
+) -> RtkPayloadCompressionResult:
+    setting = _setting_from_litellm_params(litellm_params)
+    dict_setting = (
+        _metadata_value_from_litellm_params(litellm_params, RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY)
+        if isinstance(litellm_params, Mapping)
+        else None
+    )
+    label = model_label if model_label is not None else model_label_from_litellm_params(litellm_params)
+    return compress_request_body_result(
+        setting,
+        dict_setting,
+        headers,
+        content,
+        force_plain=force_plain,
+        model_label=label,
+    )
 
 
 def compress_request_body_for_litellm_params(
     litellm_params: Mapping[str, object] | None,
     headers: dict[str, object] | None,
     content: str | bytes | None,
+    *,
+    force_plain: bool = False,
+    model_label: str | None = None,
 ) -> tuple[dict[str, object] | None, str | bytes | None]:
-    return compress_request_body(_setting_from_litellm_params(litellm_params), headers, content)
+    result = compress_request_body_result_for_litellm_params(
+        litellm_params,
+        headers,
+        content,
+        force_plain=force_plain,
+        model_label=model_label,
+    )
+    return result.headers, result.content
+
+
+def _get_header_case_insensitive(headers: object, name: str) -> object | None:
+    if headers is None:
+        return None
+    items: list[tuple[object, object]] | None = None
+    if isinstance(headers, Mapping):
+        mapping = cast(Mapping[object, object], headers)
+        items = list(mapping.items())
+    else:
+        items_method = getattr(headers, "items", None)
+        if callable(items_method):
+            try:
+                items = list(cast(Iterable[tuple[object, object]], items_method()))
+            except Exception:
+                return None
+    if items is None:
+        return None
+    for key, value in items:
+        if isinstance(key, str) and key.lower() == name:
+            return value
+    return None
+
+
+def is_unknown_dictionary_response(status_code: object, headers: object) -> bool:
+    if status_code != 428:
+        return False
+    value = _get_header_case_insensitive(headers, RTK_ERROR_CODE_HEADER.lower())
+    return isinstance(value, str) and value.strip().lower() == RTK_ERROR_UNKNOWN_DICTIONARY
+
+
+class _AsyncPostClient(Protocol):
+    async def post(
+        self,
+        *,
+        url: str,
+        headers: dict[str, object] | None,
+        data: str | bytes | None,
+        timeout: float | httpx.Timeout,
+        stream: bool,
+        logging_obj: object,
+    ) -> httpx.Response: ...
+
+
+class _SyncPostClient(Protocol):
+    def post(
+        self,
+        *,
+        url: str,
+        headers: dict[str, object] | None,
+        data: str | bytes | None,
+        timeout: float | httpx.Timeout,
+        stream: bool,
+        logging_obj: object,
+    ) -> httpx.Response: ...
+
+
+def _fallback_call_id(logging_obj: object, headers: Mapping[str, object] | None) -> str | None:
+    for attr in ("litellm_call_id", "litellm_trace_id"):
+        value = getattr(logging_obj, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() in ("x-litellm-call-id", "x-request-id", "x-litellm-trace-id"):
+                if isinstance(value, str) and value:
+                    return value
+    return None
+
+
+def _response_is_success(response: object) -> bool:
+    status_code = getattr(response, "status_code", None)
+    return not (isinstance(status_code, int) and not isinstance(status_code, bool) and status_code >= 400)
+
+
+def _should_fallback_to_plain(
+    compression: RtkPayloadCompressionResult,
+    status_code: object,
+    response_headers: object,
+) -> bool:
+    return compression.dict_sha is not None and is_unknown_dictionary_response(status_code, response_headers)
+
+
+def _record_fallback_retry_outcome(
+    *,
+    model_label: str,
+    dict_sha: str,
+    call_id: str | None,
+    response: object | None,
+    failed: bool = False,
+) -> None:
+    success = False if failed else _response_is_success(response)
+    record_zstd_dict_fallback_retry_result(model_label, success=success)
+    log_zstd_dict_fallback(
+        model=model_label,
+        dict_sha=dict_sha,
+        reason=RTK_ERROR_UNKNOWN_DICTIONARY,
+        retry_result="success" if success else "failure",
+        call_id=call_id,
+    )
+
+
+async def _retry_plain_zstd_async(
+    client: _AsyncPostClient,
+    *,
+    api_base: str,
+    headers: dict[str, object],
+    raw_body: str | bytes,
+    litellm_params: Mapping[str, object] | None,
+    model_label: str,
+    timeout: float | httpx.Timeout,
+    stream: bool,
+    logging_obj: object,
+    dict_sha: str,
+    call_id: str | None,
+) -> httpx.Response:
+    try:
+        retry_compression = compress_request_body_result_for_litellm_params(
+            litellm_params,
+            headers,
+            raw_body,
+            force_plain=True,
+            model_label=model_label,
+        )
+        response = await client.post(
+            url=api_base,
+            headers=retry_compression.headers,
+            data=retry_compression.content,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+        )
+    except Exception:
+        _record_fallback_retry_outcome(
+            model_label=model_label,
+            dict_sha=dict_sha,
+            call_id=call_id,
+            response=None,
+            failed=True,
+        )
+        raise
+    _record_fallback_retry_outcome(
+        model_label=model_label,
+        dict_sha=dict_sha,
+        call_id=call_id,
+        response=response,
+    )
+    return response
+
+
+def _retry_plain_zstd_sync(
+    client: _SyncPostClient,
+    *,
+    api_base: str,
+    headers: dict[str, object],
+    raw_body: str | bytes,
+    litellm_params: Mapping[str, object] | None,
+    model_label: str,
+    timeout: float | httpx.Timeout,
+    stream: bool,
+    logging_obj: object,
+    dict_sha: str,
+    call_id: str | None,
+) -> httpx.Response:
+    try:
+        retry_compression = compress_request_body_result_for_litellm_params(
+            litellm_params,
+            headers,
+            raw_body,
+            force_plain=True,
+            model_label=model_label,
+        )
+        response = client.post(
+            url=api_base,
+            headers=retry_compression.headers,
+            data=retry_compression.content,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+        )
+    except Exception:
+        _record_fallback_retry_outcome(
+            model_label=model_label,
+            dict_sha=dict_sha,
+            call_id=call_id,
+            response=None,
+            failed=True,
+        )
+        raise
+    _record_fallback_retry_outcome(
+        model_label=model_label,
+        dict_sha=dict_sha,
+        call_id=call_id,
+        response=response,
+    )
+    return response
+
+
+async def post_request_with_rtk_compression_async(
+    async_httpx_client: object,
+    *,
+    api_base: str,
+    headers: dict[str, object],
+    raw_body: str | bytes,
+    litellm_params: Mapping[str, object] | None,
+    timeout: float | httpx.Timeout,
+    stream: bool,
+    logging_obj: object,
+) -> httpx.Response:
+    """Compress a request and resend once as plain zstd on an unknown dictionary 428."""
+    model_label = model_label_from_litellm_params(litellm_params)
+    call_id = _fallback_call_id(logging_obj, headers)
+    compression = compress_request_body_result_for_litellm_params(
+        litellm_params,
+        headers,
+        raw_body,
+        model_label=model_label,
+    )
+    client = cast(_AsyncPostClient, async_httpx_client)
+    try:
+        response = await client.post(
+            url=api_base,
+            headers=compression.headers,
+            data=compression.content,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+        )
+    except httpx.HTTPStatusError as dict_error:
+        if not _should_fallback_to_plain(
+            compression,
+            dict_error.response.status_code,
+            dict_error.response.headers,
+        ):
+            raise
+        dict_sha = cast(str, compression.dict_sha)
+        record_zstd_dict_fallback(dict_sha, model_label, reason=RTK_ERROR_UNKNOWN_DICTIONARY)
+        return await _retry_plain_zstd_async(
+            client,
+            api_base=api_base,
+            headers=headers,
+            raw_body=raw_body,
+            litellm_params=litellm_params,
+            model_label=model_label,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+            dict_sha=dict_sha,
+            call_id=call_id,
+        )
+    if _should_fallback_to_plain(
+        compression,
+        getattr(response, "status_code", None),
+        getattr(response, "headers", None),
+    ):
+        dict_sha = cast(str, compression.dict_sha)
+        record_zstd_dict_fallback(dict_sha, model_label, reason=RTK_ERROR_UNKNOWN_DICTIONARY)
+        return await _retry_plain_zstd_async(
+            client,
+            api_base=api_base,
+            headers=headers,
+            raw_body=raw_body,
+            litellm_params=litellm_params,
+            model_label=model_label,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+            dict_sha=dict_sha,
+            call_id=call_id,
+        )
+    return response
+
+
+def post_request_with_rtk_compression_sync(
+    sync_httpx_client: object,
+    *,
+    api_base: str,
+    headers: dict[str, object],
+    raw_body: str | bytes,
+    litellm_params: Mapping[str, object] | None,
+    timeout: float | httpx.Timeout,
+    stream: bool,
+    logging_obj: object,
+) -> httpx.Response:
+    """Sync counterpart of ``post_request_with_rtk_compression_async``."""
+    model_label = model_label_from_litellm_params(litellm_params)
+    call_id = _fallback_call_id(logging_obj, headers)
+    compression = compress_request_body_result_for_litellm_params(
+        litellm_params,
+        headers,
+        raw_body,
+        model_label=model_label,
+    )
+    client = cast(_SyncPostClient, sync_httpx_client)
+    try:
+        response = client.post(
+            url=api_base,
+            headers=compression.headers,
+            data=compression.content,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+        )
+    except httpx.HTTPStatusError as dict_error:
+        if not _should_fallback_to_plain(
+            compression,
+            dict_error.response.status_code,
+            dict_error.response.headers,
+        ):
+            raise
+        dict_sha = cast(str, compression.dict_sha)
+        record_zstd_dict_fallback(dict_sha, model_label, reason=RTK_ERROR_UNKNOWN_DICTIONARY)
+        return _retry_plain_zstd_sync(
+            client,
+            api_base=api_base,
+            headers=headers,
+            raw_body=raw_body,
+            litellm_params=litellm_params,
+            model_label=model_label,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+            dict_sha=dict_sha,
+            call_id=call_id,
+        )
+    if _should_fallback_to_plain(
+        compression,
+        getattr(response, "status_code", None),
+        getattr(response, "headers", None),
+    ):
+        dict_sha = cast(str, compression.dict_sha)
+        record_zstd_dict_fallback(dict_sha, model_label, reason=RTK_ERROR_UNKNOWN_DICTIONARY)
+        return _retry_plain_zstd_sync(
+            client,
+            api_base=api_base,
+            headers=headers,
+            raw_body=raw_body,
+            litellm_params=litellm_params,
+            model_label=model_label,
+            timeout=timeout,
+            stream=stream,
+            logging_obj=logging_obj,
+            dict_sha=dict_sha,
+            call_id=call_id,
+        )
+    return response

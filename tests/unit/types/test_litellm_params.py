@@ -94,6 +94,7 @@ CONNECTION_NAMES: Final = (
     "azure_ad_token_provider",
     "litellm_credential_name",
     "rtk_payload_compression",
+    "rtk_payload_compression_dict",
     "github_copilot_auth_type",
     "github_copilot_host",
     "github_copilot_app_id",

@@ -49,7 +49,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
-from litellm.rtk_payload_compression import RtkPayloadCompression
+from litellm.rtk_payload_compression import RtkPayloadCompression, RtkPayloadCompressionDict
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
 
@@ -672,6 +672,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         description="Path to a ChatGPT OAuth auth.json for this deployment.",
     )
     rtk_payload_compression: RtkPayloadCompression = None
+    rtk_payload_compression_dict: RtkPayloadCompressionDict = None
     fireworks_forward_user_id: bool | None = Field(
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",
@@ -875,6 +876,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     check_provider_endpoint: ReadOnly[bool | None]
     litellm_credential_name: str | None
     rtk_payload_compression: ReadOnly[RtkPayloadCompression]
+    rtk_payload_compression_dict: ReadOnly[RtkPayloadCompressionDict]
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None
     ## VERTEX AI ##

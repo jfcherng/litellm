@@ -207,7 +207,10 @@ from litellm.responses.streaming_iterator import (
     with_token_limit_checks,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.rtk_payload_compression import compress_request_body_for_litellm_params
+from litellm.rtk_payload_compression import (
+    post_request_with_rtk_compression_async,
+    post_request_with_rtk_compression_sync,
+)
 from litellm.types.containers.main import (
     ContainerFileListResponse,
     ContainerListResponse,
@@ -1132,15 +1135,13 @@ class BaseLLMHTTPHandler:
         response: httpx.Response | None = None
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
-                request_headers, request_body = compress_request_body_for_litellm_params(
-                    litellm_params,
-                    headers,
-                    signed_json_body if signed_json_body is not None else _dumps_json_request_body(data),
-                )
-                response = await async_httpx_client.post(
-                    url=api_base,
-                    headers=request_headers,
-                    data=request_body,
+                raw_body = signed_json_body if signed_json_body is not None else _dumps_json_request_body(data)
+                response = await post_request_with_rtk_compression_async(
+                    async_httpx_client,
+                    api_base=api_base,
+                    headers=headers,
+                    raw_body=raw_body,
+                    litellm_params=litellm_params,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -1187,15 +1188,13 @@ class BaseLLMHTTPHandler:
 
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
-                request_headers, request_body = compress_request_body_for_litellm_params(
-                    litellm_params,
-                    headers,
-                    signed_json_body if signed_json_body is not None else _dumps_json_request_body(data),
-                )
-                response = sync_httpx_client.post(
-                    url=api_base,
-                    headers=request_headers,
-                    data=request_body,
+                raw_body = signed_json_body if signed_json_body is not None else _dumps_json_request_body(data)
+                response = post_request_with_rtk_compression_sync(
+                    sync_httpx_client,
+                    api_base=api_base,
+                    headers=headers,
+                    raw_body=raw_body,
+                    litellm_params=litellm_params,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
