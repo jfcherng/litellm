@@ -169,7 +169,7 @@ litellm 送出時一律寫小寫 `sha256:<64 hex>`。接受裸 64 hex 與大寫�
     {
       "name": "deepseek-v1",
       "sha256": "<64 hex>",
-      "size": 1048576,
+      "size": 524288,
       "dict_id": 12345,
       "level": 6,
       "trained_at": "2026-12-28",
@@ -180,6 +180,8 @@ litellm 送出時一律寫小寫 `sha256:<64 hex>`。接受裸 64 hex 與大寫�
 ```
 
 `ratio` 的語意是壓縮後大小除以原始大小（compressed bytes / raw bytes），與 `_utils/rtk-zstd-dicts/train_dict.py` 寫入的值一致，例如 `0.49` 表示壓縮後約為原始大小的 49%。litellm 不讀取這個欄位，僅作為 manifest 資訊保留。
+
+本 fork 的標準字典大小為 512 KiB（`524288` bytes，`_utils/rtk-zstd-dicts/train_dict.py` 的預設 `--dict-size`）。litellm / tiny-gateway 的載入器依 sha256 與 manifest 載入，不寫死字典大小；`manifest.json` 的 `size` 與實際 `.dict` 檔案大小需一致。
 
 - 設定的值是 sha256 形式時，直接依 sha256 找對應的 `.dict` 檔，不需要 manifest。manifest 不存在時，sha 形式的設定仍可運作
 - 設定的值不是 sha256 形式時，視為字典名稱，透過 manifest 的 `name` 解析成 sha256，再載入該 sha256 的 `.dict` 檔
