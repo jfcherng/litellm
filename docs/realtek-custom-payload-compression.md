@@ -147,6 +147,17 @@ model_list:
 - client 傳入的 `rtk_payload_compression` 與 `rtk_payload_compression_dict` 會被 `shaping.py` 移除，不會洩漏到 provider request body
 - metadata 中的 `_rtk_payload_compression` 與 `_rtk_payload_compression_dict` 不會進入 provider request body；但若 callback 或 tracing 會序列化完整 metadata，可能看到這些內部 key
 
+### 同步與非同步壓縮路徑
+
+async handler 只在需要且值得時把壓縮工作移出 event loop：
+
+- model 未設定 `rtk_payload_compression` 時直接同步回傳，不經過 executor
+- body 的 UTF-8 byte 長度小於 `RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES`（預設 `65536` bytes）時，同步在 event loop 執行壓縮（小 body 的壓縮時間通常只有數 ms，避免 thread hop 與排程成本）
+- body 大於等於門檻時，丟到每個 worker process 專用的 bounded `ThreadPoolExecutor`（`max_workers=1`，thread 名稱前綴 `litellm-rtk-compress`），避免使用預設 unbounded executor 造成 thread 超賣；同一 worker 的壓縮並行度與原本同步路徑相同，但 event loop 保持可回應
+- `RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES` 為 `0` 時，所有非空 body 都走 async thread。空白值使用預設；非整數或負數記錄一次 warning 後使用預設值
+- 428 fallback 重送 plain zstd 時也套用相同門檻與 bounded executor
+- sync handler（`*_sync`）維持原本同步路徑
+
 ### 字典標頭協定
 
 litellm 與 gateway（`tiny-gateway`）共用 request header `x-rtk-zstd-dict`（HTTP header 不分大小寫）：

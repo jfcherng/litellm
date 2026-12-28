@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -16,6 +17,8 @@ from litellm.proxy._types import ConfigYAML, ModelParams
 from litellm.router_python_host import python_host
 from litellm.router_rust.invoke.shaping import Shaping, update_kwargs_with_deployment
 from litellm.rtk_payload_compression import (
+    RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV,
+    RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES,
     RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY,
     RTK_PAYLOAD_COMPRESSION_METADATA_KEY,
     RtkPayloadCompressionResult,
@@ -1368,6 +1371,7 @@ async def _tick_until_stopped(ticks: list[int], stop: asyncio.Event) -> None:
 async def test_post_request_with_rtk_compression_async_offloads_compression_from_event_loop(monkeypatch):
     from litellm import rtk_payload_compression as rpc
 
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, "0")
     real_compress = rpc.compress_request_body_result_for_litellm_params
     entered = threading.Event()
     release = threading.Event()
@@ -1430,6 +1434,7 @@ async def test_post_request_with_rtk_compression_async_offloads_compression_from
 async def test_post_request_with_rtk_compression_async_offloads_plain_retry_compression(monkeypatch):
     from litellm import rtk_payload_compression as rpc
 
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, "0")
     dict_sha = "sha256:" + "a" * 64
     entered = [threading.Event(), threading.Event()]
     release = [threading.Event(), threading.Event()]
@@ -1514,3 +1519,183 @@ async def test_post_request_with_rtk_compression_async_offloads_plain_retry_comp
     assert first_headers["x-rtk-zstd-dict"] == dict_sha
     assert "x-rtk-zstd-dict" not in second_headers
     assert client.post.await_args_list[1].kwargs["data"] == b"retry-plain-zstd"
+
+
+def test_async_compression_min_bytes_env_parsing(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.delenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, raising=False)
+    assert rpc._async_compression_min_bytes() == RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES == 65536
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, "   ")
+    assert rpc._async_compression_min_bytes() == 65536
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, " 4096 ")
+    assert rpc._async_compression_min_bytes() == 4096
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, "0")
+    assert rpc._async_compression_min_bytes() == 0
+    for invalid in ("-1", "12.5", "abc"):
+        monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, invalid)
+        assert rpc._async_compression_min_bytes() == 65536
+
+
+@pytest.mark.asyncio
+async def test_post_request_with_rtk_compression_async_small_body_uses_sync_path(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.delenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, raising=False)
+    body = _json_body()
+    assert len(body.encode("utf-8")) < RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES
+    real_compress = rpc.compress_request_body_result_for_litellm_params
+    compression_threads: list[int] = []
+
+    def tracking_compress(*args: object, **kwargs: object) -> object:
+        compression_threads.append(threading.get_ident())
+        return real_compress(*args, **kwargs)
+
+    monkeypatch.setattr(rpc, "compress_request_body_result_for_litellm_params", tracking_compress)
+    client = Mock()
+    client.post = AsyncMock(return_value=_http_response(200))
+    loop_thread = threading.get_ident()
+    response = await post_request_with_rtk_compression_async(
+        client,
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        raw_body=body,
+        litellm_params={"metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5"}},
+        timeout=5.0,
+        stream=False,
+        logging_obj=SimpleNamespace(litellm_call_id="small-sync-call"),
+    )
+
+    assert response.status_code == 200
+    assert compression_threads == [loop_thread]
+    assert _lower_headers(client.post.await_args.kwargs["headers"])["content-encoding"] == "zstd"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("offset", "expected_offload"), [(0, True), (1, False)])
+async def test_post_request_with_rtk_compression_async_threshold_uses_utf8_bytes(
+    monkeypatch, offset, expected_offload
+):
+    from litellm import rtk_payload_compression as rpc
+
+    body = json.dumps(
+        {"messages": [{"role": "user", "content": "é" * 600}]},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    encoded_size = len(body.encode("utf-8"))
+    assert len(body) < encoded_size
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, str(encoded_size + offset))
+    real_compress = rpc.compress_request_body_result_for_litellm_params
+    compression_threads: list[int] = []
+
+    def tracking_compress(*args: object, **kwargs: object) -> object:
+        compression_threads.append(threading.get_ident())
+        return real_compress(*args, **kwargs)
+
+    monkeypatch.setattr(rpc, "compress_request_body_result_for_litellm_params", tracking_compress)
+    client = Mock()
+    client.post = AsyncMock(return_value=_http_response(200))
+    loop_thread = threading.get_ident()
+    response = await post_request_with_rtk_compression_async(
+        client,
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        raw_body=body,
+        litellm_params={"metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5"}},
+        timeout=5.0,
+        stream=False,
+        logging_obj=SimpleNamespace(litellm_call_id="utf8-threshold-call"),
+    )
+
+    assert response.status_code == 200
+    assert len(compression_threads) == 1
+    assert (compression_threads[0] != loop_thread) is expected_offload
+
+
+@pytest.mark.asyncio
+async def test_post_request_with_rtk_compression_async_without_setting_uses_sync_path(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, "0")
+    body = json.dumps({"messages": [{"role": "user", "content": "a" * 70000}]}, separators=(",", ":"))
+    real_compress = rpc.compress_request_body_result_for_litellm_params
+    compression_threads: list[int] = []
+
+    def tracking_compress(*args: object, **kwargs: object) -> object:
+        compression_threads.append(threading.get_ident())
+        return real_compress(*args, **kwargs)
+
+    monkeypatch.setattr(rpc, "compress_request_body_result_for_litellm_params", tracking_compress)
+    client = Mock()
+    client.post = AsyncMock(return_value=_http_response(200))
+    loop_thread = threading.get_ident()
+    response = await post_request_with_rtk_compression_async(
+        client,
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        raw_body=body,
+        litellm_params={"metadata": {}},
+        timeout=5.0,
+        stream=False,
+        logging_obj=SimpleNamespace(litellm_call_id="unconfigured-call"),
+    )
+
+    assert response.status_code == 200
+    assert compression_threads == [loop_thread]
+    posted = client.post.await_args.kwargs
+    assert "content-encoding" not in _lower_headers(posted["headers"])
+    assert posted["data"] == body
+
+
+@pytest.mark.asyncio
+async def test_async_compression_executor_is_bounded_per_worker(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.setenv(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV, "0")
+    active = 0
+    max_active = 0
+    compression_threads: set[int] = set()
+    lock = threading.Lock()
+
+    def slow_compress(*args: object, **kwargs: object) -> RtkPayloadCompressionResult:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            compression_threads.add(threading.get_ident())
+        try:
+            time.sleep(0.03)
+            return RtkPayloadCompressionResult(
+                headers={"Content-Encoding": "zstd"},
+                content=b"compressed",
+                encoding="zstd",
+                dict_sha=None,
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(rpc, "compress_request_body_result_for_litellm_params", slow_compress)
+
+    async def one(index: int) -> httpx.Response:
+        client = Mock()
+        client.post = AsyncMock(return_value=_http_response(200))
+        return await post_request_with_rtk_compression_async(
+            client,
+            api_base="http://upstream/v1/chat/completions",
+            headers={"content-type": "application/json"},
+            raw_body=_json_body(),
+            litellm_params={"metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5"}},
+            timeout=5.0,
+            stream=False,
+            logging_obj=SimpleNamespace(litellm_call_id=f"bounded-{index}"),
+        )
+
+    responses = await asyncio.gather(*(one(i) for i in range(4)))
+
+    assert all(response.status_code == 200 for response in responses)
+    assert rpc._RTK_PAYLOAD_COMPRESSION_MAX_WORKERS == 1
+    assert rpc._get_compression_executor()._max_workers == 1
+    assert max_active == 1
+    assert len(compression_threads) == 1

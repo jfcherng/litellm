@@ -29,7 +29,9 @@ import stat
 import threading
 import time
 from collections.abc import Iterable, Mapping, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias, cast
@@ -42,6 +44,14 @@ RTK_PAYLOAD_COMPRESSION_LEVEL_RANGES: Final[Mapping[str, tuple[int, int]]] = {"g
 RTK_PAYLOAD_COMPRESSION_METADATA_KEY: Final = "_rtk_payload_compression"
 RTK_PAYLOAD_COMPRESSION_DICT_METADATA_KEY: Final = "_rtk_payload_compression_dict"
 _RTK_PAYLOAD_COMPRESSION_MIN_BYTES: Final = 1024
+RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV: Final = "RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES"
+RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES: Final = 65536
+# One dedicated compression thread per worker process keeps the async path
+# bounded to the same per-worker compression concurrency as the original
+# synchronous path while leaving the event loop free. Keep this within 1-2.
+_RTK_PAYLOAD_COMPRESSION_MAX_WORKERS: Final = 1
+_compression_executor: ThreadPoolExecutor | None = None
+_compression_executor_lock: Final = threading.Lock()
 
 RTK_ZSTD_DICT_HEADER: Final = "x-rtk-zstd-dict"
 RTK_ERROR_CODE_HEADER: Final = "X-RTK-Error-Code"
@@ -974,6 +984,50 @@ def _record_fallback_retry_outcome(
     )
 
 
+def _async_compression_min_bytes() -> int:
+    raw = os.environ.get(RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV)
+    if raw is None or not raw.strip():
+        return RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = -1
+    if value < 0:
+        _warn_once(
+            ("async-min-bytes", raw),
+            "Ignoring invalid %s=%r; using %s bytes",
+            RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES_ENV,
+            raw,
+            RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES,
+        )
+        return RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES
+    return value
+
+
+def _should_offload_compression(content: str | bytes | None, min_bytes: int) -> bool:
+    if not content:
+        return False
+    if isinstance(content, str):
+        # UTF-8 byte length is >= character length, so a string at or above
+        # the threshold in characters avoids an extra encode for large bodies.
+        if len(content) >= min_bytes:
+            return True
+        return len(content.encode("utf-8")) >= min_bytes
+    return len(content) >= min_bytes
+
+
+def _get_compression_executor() -> ThreadPoolExecutor:
+    global _compression_executor
+    if _compression_executor is None:
+        with _compression_executor_lock:
+            if _compression_executor is None:
+                _compression_executor = ThreadPoolExecutor(
+                    max_workers=_RTK_PAYLOAD_COMPRESSION_MAX_WORKERS,
+                    thread_name_prefix="litellm-rtk-compress",
+                )
+    return _compression_executor
+
+
 async def _compress_request_body_result_for_litellm_params_async(
     litellm_params: Mapping[str, object] | None,
     headers: dict[str, object] | None,
@@ -982,13 +1036,29 @@ async def _compress_request_body_result_for_litellm_params_async(
     force_plain: bool = False,
     model_label: str | None = None,
 ) -> RtkPayloadCompressionResult:
-    return await asyncio.to_thread(
-        compress_request_body_result_for_litellm_params,
-        litellm_params,
-        headers,
+    if _setting_from_litellm_params(litellm_params) is None or not _should_offload_compression(
         content,
-        force_plain=force_plain,
-        model_label=model_label,
+        _async_compression_min_bytes(),
+    ):
+        return compress_request_body_result_for_litellm_params(
+            litellm_params,
+            headers,
+            content,
+            force_plain=force_plain,
+            model_label=model_label,
+        )
+    executor = _get_compression_executor()
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        executor,
+        partial(
+            compress_request_body_result_for_litellm_params,
+            litellm_params,
+            headers,
+            content,
+            force_plain=force_plain,
+            model_label=model_label,
+        ),
     )
 
 
