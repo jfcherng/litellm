@@ -1145,6 +1145,7 @@ class BaseLLMHTTPHandler:
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
+                    request_data=None if signed_json_body is not None else data,
                 )
             except httpx.HTTPStatusError as e:
                 hit_max_retry = i + 1 == max_retry_on_unprocessable_entity_error
@@ -1198,6 +1199,7 @@ class BaseLLMHTTPHandler:
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
+                    request_data=None if signed_json_body is not None else data,
                 )
             except httpx.HTTPStatusError as e:
                 hit_max_retry = i + 1 == max_retry_on_unprocessable_entity_error

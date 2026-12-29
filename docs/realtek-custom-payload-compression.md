@@ -97,7 +97,7 @@ model_list:
 - `litellm/router_rust/invoke/shaping.py`
   - `update_kwargs_with_deployment()` 只呼叫 `apply_rtk_payload_compression_to_metadata()`；把兩個設定寫入 metadata、移除殘留 key 與 client 同名 kwarg 的邏輯都在 rtk 模組
 - `litellm/llms/custom_httpx/llm_http_handler.py`
-  - `BaseLLMHTTPHandler._make_common_async_call()` 與 `_make_common_sync_call()` 只把原本的壓縮呼叫加 post 換成 `post_request_with_rtk_compression_async()` / `post_request_with_rtk_compression_sync()`
+  - `BaseLLMHTTPHandler._make_common_async_call()` 與 `_make_common_sync_call()` 只把原本的壓縮呼叫加 post 換成 `post_request_with_rtk_compression_async()` / `post_request_with_rtk_compression_sync()`，並傳入 `request_data` 供圖片比例快速偵測
   - 壓縮、送出、428 `unknown_dictionary` 偵測、plain zstd 重送、fallback metric / log 與冷卻狀態全部集中在 rtk 模組，上游 handler 沒有新增 helper 方法或分支邏輯
 
 ## 設計
@@ -157,6 +157,21 @@ async handler 只在需要且值得時把壓縮工作移出 event loop：
 - `RTK_PAYLOAD_COMPRESSION_ASYNC_MIN_BYTES` 為 `0` 時，所有非空 body 都走 async thread。空白值使用預設；非整數或負數記錄一次 warning 後使用預設值
 - 428 fallback 重送 plain zstd 時也套用相同門檻與 bounded executor
 - sync handler（`*_sync`）維持原本同步路徑
+
+### 圖片主導 payload 的自動 zstd 等級
+
+已壓縮的圖片（JPEG/PNG/WebP）轉成 base64 放進 JSON 後，zstd 只能把 base64 的膨脹收回去（約 1.33–1.44x），提高 zstd level 幾乎不會多壓到 bytes，卻會大幅增加 CPU（實測 2.9MB PNG base64：level 2 約 6ms / 1.33x，level 3 約 36ms / 1.36x，level 5 約 72ms / 1.41x）。
+
+因此 zstd 壓縮前會先做便宜的文字掃描估算 base64 圖片佔比，不解析 JSON：
+
+- 支援 OpenAI 風格的 data URI：`data:image/<mime>;base64,<base64>`
+- 支援 Anthropic 風格的 base64 image block：`"media_type":"image/..."` 之後接 `"data":"<base64>"`
+- base64 圖片 bytes 佔 raw body 比例 `>= 40%` 時，effective zstd level 會降為 `min(configured_level, 2)`；設定本來就是 `zstd:1` 時維持 1，不會被調高
+- 未達門檻、沒有圖片、或 codec 是 gzip 時，維持原本設定的 level
+- 降到 level 2 只影響該次壓縮的等級；字典、`x-rtk-zstd-dict` header、428 fallback retry 與 metrics 行為不變
+- HTTP handler 會把序列化前的 request `data`（有 `messages` 的 chat request）一起傳進壓縮流程；`_base64_image_bytes_from_request_data()` 只走訪 `messages[].content` 的 blocks，直接對已解碼的 image string 取 `len()`，不掃 raw JSON，而且累積到 `len(raw) * 0.4` 就提早返回（門檻只需過或不過，不需要精確總和）。代表性 payload 實測約 4–14µs，較掃 raw bytes 的 1.2–7.5ms 快 240–530 倍
+- 若沒有 request data（例如 `signed_json_body`、直接呼叫 helper）：body <= 64KiB 時仍用 `_base64_image_bytes()` 精確掃描（小 body 成本很低）；body > 64KiB 時改用 `_estimate_image_heavy_raw()` 抽樣估計：在 body 均勻取 32 個 256-byte window，window 內非 base64 字元 <= 2 個就算純 base64 window，以純 window 比例估計圖片佔比（O(1) 不隨 body 大小成長，實測約 15µs，比精確掃快 86–417 倍）
+- 兩條路徑都以 `_RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_MIN_RATIO = 0.4`（單一浮點數）比較門檻。抽樣估計在 40% 邊界附近可能翻面，但只影響選 level 2 或原設定，不影響壓縮正確性
 
 ### 字典標頭協定
 

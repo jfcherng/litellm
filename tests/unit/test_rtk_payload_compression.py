@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import gzip
 import hashlib
 import json
@@ -398,6 +399,364 @@ def _zstd_codec():
     if not hasattr(codec, "train_dict") or not hasattr(codec, "ZstdDict"):
         pytest.skip("zstd dictionary API unavailable")
     return codec
+
+
+def _recording_zstd_codec(levels: list[int]):
+    codec = _zstd_codec()
+
+    class RecordingCodec:
+        @staticmethod
+        def compress(data: bytes, level: int, *, zstd_dict: object | None = None) -> bytes:
+            levels.append(level)
+            return codec.compress(data, level, zstd_dict=zstd_dict)
+
+    return RecordingCodec
+
+
+def _body_with_base64_image(total_len: int, image_bytes: int = 1000) -> bytes:
+    prefix = b'{"a":"data:image/png;base64,'
+    mid = b'","pad":"'
+    suffix = b'"}'
+    filler_len = total_len - len(prefix) - image_bytes - len(mid) - len(suffix)
+    assert filler_len >= 0
+    return prefix + b"A" * image_bytes + mid + b"x" * filler_len + suffix
+
+
+def _large_base64_image() -> str:
+    return base64.b64encode(bytes(range(256)) * 20).decode()
+
+
+def test_base64_image_bytes_detects_data_uri_and_anthropic_blocks():
+    from litellm.rtk_payload_compression import _base64_image_bytes
+
+    data_uri = b'{"url":"data:image/png;base64,QUJDRA=="}'
+    assert _base64_image_bytes(data_uri) == len("QUJDRA==")
+
+    anthropic = b'{ "type" : "base64", "media_type" : "image/jpeg", "data" : "QUJDRA==" }'
+    assert _base64_image_bytes(anthropic) == len("QUJDRA==")
+
+    assert _base64_image_bytes(_json_body().encode()) == 0
+
+
+def test_image_heavy_payload_uses_fast_zstd_level(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+    body = _body_with_base64_image(2500, 1000)
+
+    out_headers, out_body = compress_request_body("zstd:5", {"content-type": "application/json"}, body)
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [2]
+    assert _decompress("zstd", out_body) == body
+
+
+def test_image_heavy_payload_does_not_raise_lower_zstd_level(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+    body = _body_with_base64_image(2500, 1000)
+
+    out_headers, out_body = compress_request_body("zstd:1", {"content-type": "application/json"}, body)
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [1]
+
+
+def test_image_fraction_below_threshold_keeps_configured_zstd_level(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+    body = _body_with_base64_image(2501, 1000)
+
+    out_headers, out_body = compress_request_body("zstd:5", {"content-type": "application/json"}, body)
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [5]
+
+
+def test_anthropic_image_block_uses_fast_zstd_level(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+    body = json.dumps(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe this"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": _large_base64_image(),
+                            },
+                        },
+                    ],
+                }
+            ]
+        },
+        separators=(",", ":"),
+    )
+
+    out_headers, out_body = compress_request_body("zstd:5", {"content-type": "application/json"}, body)
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [2]
+    assert _decompress("zstd", out_body) == body.encode("utf-8")
+
+
+def test_base64_image_bytes_from_request_data_counts_supported_shapes():
+    from litellm.rtk_payload_compression import _base64_image_bytes_from_request_data
+
+    openai_b64 = base64.b64encode(b"x" * 100).decode()
+    anthropic_b64 = base64.b64encode(b"y" * 55).decode()
+    request_data = {
+        "messages": [
+            {"role": "user", "content": "text only"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64," + openai_b64},
+                    },
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64," + openai_b64},
+                    {
+                        "type": "tool_result",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/jpeg",
+                                    "data": anthropic_b64,
+                                },
+                            },
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": "ignored",
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+        "tools": [{"type": "function", "function": {"name": "tool"}}],
+    }
+
+    assert _base64_image_bytes_from_request_data(request_data) == (
+        len(openai_b64) * 2 + len(anthropic_b64)
+    )
+    assert _base64_image_bytes_from_request_data(SimpleNamespace()) is None
+    assert _base64_image_bytes_from_request_data({"input": "no messages"}) is None
+    assert _base64_image_bytes_from_request_data({"messages": "not a list"}) is None
+
+
+def test_request_data_fast_path_avoids_raw_scan(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+
+    def fail_raw_scan(raw: bytes) -> int:
+        raise AssertionError("raw body scan should not run when request_data has messages")
+
+    monkeypatch.setattr(rpc, "_base64_image_bytes", fail_raw_scan)
+    image_b64 = _large_base64_image()
+    request_data = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}}
+                ],
+            }
+        ]
+    }
+    body = json.dumps(request_data, separators=(",", ":"))
+
+    out_headers, out_body = compress_request_body(
+        "zstd:5",
+        {"content-type": "application/json"},
+        body,
+        request_data=request_data,
+    )
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [2]
+    assert _decompress("zstd", out_body) == body.encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_make_common_async_call_passes_request_data_to_compression(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+
+    def fail_raw_scan(raw: bytes) -> int:
+        raise AssertionError("raw body scan should not run from the HTTP handler fast path")
+
+    monkeypatch.setattr(rpc, "_base64_image_bytes", fail_raw_scan)
+    image_b64 = _large_base64_image()
+    data: dict[str, object] = {
+        "model": "m",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}}
+                ],
+            }
+        ],
+    }
+    client = Mock()
+    client.post = AsyncMock(return_value=_http_response(200))
+    handler = BaseLLMHTTPHandler()
+
+    result = await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=_provider_config(),
+        api_base="http://upstream/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        data=data,
+        timeout=5.0,
+        litellm_params={"metadata": {RTK_PAYLOAD_COMPRESSION_METADATA_KEY: "zstd:5"}},
+        logging_obj=SimpleNamespace(litellm_call_id="fast-image-call"),
+    )
+
+    assert result.status_code == 200
+    assert levels == [2]
+    posted = client.post.await_args.kwargs
+    assert _lower_headers(posted["headers"])["content-encoding"] == "zstd"
+    assert json.loads(_decompress("zstd", posted["data"])) == data
+
+
+def test_unsupported_request_data_falls_back_to_raw_scan(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+    original_scan = rpc._base64_image_bytes
+    scans: list[int] = []
+
+    def counting_scan(raw: bytes) -> int:
+        scans.append(len(raw))
+        return original_scan(raw)
+
+    monkeypatch.setattr(rpc, "_base64_image_bytes", counting_scan)
+    body = _body_with_base64_image(2500, 1000)
+
+    out_headers, out_body = compress_request_body(
+        "zstd:5",
+        {"content-type": "application/json"},
+        body,
+        request_data={"input": "not a chat request"},
+    )
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [2]
+    assert scans == [len(body)]
+
+
+def test_request_data_detection_stops_once_min_bytes_reached():
+    from litellm.rtk_payload_compression import _base64_image_bytes_from_request_data
+
+    first_b64 = "A" * 500
+    second_b64 = "B" * 700
+    request_data = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64," + first_b64},
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64," + second_b64},
+                    },
+                ],
+            }
+        ]
+    }
+
+    assert _base64_image_bytes_from_request_data(request_data) == 1200
+    early = _base64_image_bytes_from_request_data(request_data, min_bytes=500)
+    assert early is not None and 500 <= early < 1200
+
+
+def test_large_raw_fallback_uses_sampled_estimator(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+
+    def fail_exact_scan(raw: bytes) -> int:
+        raise AssertionError("large fallback should use sampled estimator, not full scan")
+
+    monkeypatch.setattr(rpc, "_base64_image_bytes", fail_exact_scan)
+    image_heavy = _body_with_base64_image(200_000, 100_000)
+    assert len(image_heavy) > rpc._RTK_PAYLOAD_COMPRESSION_RAW_EXACT_SCAN_MAX_BYTES
+
+    out_headers, out_body = compress_request_body("zstd:5", {"content-type": "application/json"}, image_heavy)
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert levels == [2]
+
+
+def test_large_raw_fallback_estimator_keeps_level_for_text_or_small_image(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    levels: list[int] = []
+    monkeypatch.setattr(rpc, "_load_zstd_codec", lambda: _recording_zstd_codec(levels))
+
+    def fail_exact_scan(raw: bytes) -> int:
+        raise AssertionError("large fallback should use sampled estimator, not full scan")
+
+    monkeypatch.setattr(rpc, "_base64_image_bytes", fail_exact_scan)
+    text = b"hello world this is plain text " * 5000
+    text_only = b'{"a":"' + text + b'"}'
+    quarter_image = b'{"a":"data:image/png;base64,' + b"A" * 50_000 + b'","b":"' + text + b'"}'
+    assert len(text_only) > rpc._RTK_PAYLOAD_COMPRESSION_RAW_EXACT_SCAN_MAX_BYTES
+
+    for body in (text_only, quarter_image):
+        out_headers, out_body = compress_request_body("zstd:5", {"content-type": "application/json"}, body)
+        assert out_headers is not None and isinstance(out_body, bytes)
+
+    assert levels == [5, 5]
+
+
+def test_image_heavy_payload_keeps_configured_gzip_level(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    calls: list[int] = []
+    real_compress = rpc.gzip.compress
+
+    def recording_compress(data: bytes, compresslevel: int = 9, mtime: int = 0) -> bytes:
+        calls.append(compresslevel)
+        return real_compress(data, compresslevel=compresslevel, mtime=mtime)
+
+    monkeypatch.setattr(rpc.gzip, "compress", recording_compress)
+    body = _body_with_base64_image(2500, 1000)
+
+    out_headers, out_body = compress_request_body("gzip:6", {"content-type": "application/json"}, body)
+
+    assert out_headers is not None and isinstance(out_body, bytes)
+    assert calls == [6]
 
 
 def _dict_samples(seed: str = "hello world") -> list[bytes]:

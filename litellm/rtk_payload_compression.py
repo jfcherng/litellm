@@ -50,6 +50,19 @@ RTK_PAYLOAD_COMPRESSION_DEFAULT_ASYNC_MIN_BYTES: Final = 65536
 # bounded to the same per-worker compression concurrency as the original
 # synchronous path while leaving the event loop free. Keep this within 1-2.
 _RTK_PAYLOAD_COMPRESSION_MAX_WORKERS: Final = 1
+# Image-heavy bodies are mostly already-compressed base64 (JPEG/PNG/WebP):
+# capping the zstd level above 2 saves ~5x compression CPU for ~1-2% more
+# compressed bytes because the base64 alphabet is all that compresses.
+_RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_MIN_RATIO: Final = 0.4
+_RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL: Final = 2
+_RTK_PAYLOAD_COMPRESSION_RAW_EXACT_SCAN_MAX_BYTES: Final = 65536
+_RTK_PAYLOAD_COMPRESSION_RAW_SAMPLE_WINDOWS: Final = 32
+_RTK_PAYLOAD_COMPRESSION_RAW_SAMPLE_WINDOW_BYTES: Final = 256
+_RTK_PAYLOAD_COMPRESSION_RAW_SAMPLE_MAX_NON_BASE64_CHARS: Final = 2
+_BYTES_IDENTITY_TABLE: Final = bytes(range(256))
+_BASE64_ALPHABET_BYTES: Final = (
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+)
 _compression_executor: ThreadPoolExecutor | None = None
 _compression_executor_lock: Final = threading.Lock()
 
@@ -633,6 +646,173 @@ def _cache_dict_failure(sha: str, reason: str) -> None:
         _zstd_dict_failures[sha] = reason
 
 
+def _base64_image_bytes(raw: bytes) -> int:
+    """Estimate base64 image payload bytes in a JSON request body.
+
+    Supports OpenAI-style data URIs (``data:image/<mime>;base64,<data>``) and
+    Anthropic-style base64 image source blocks (``"media_type":"image/..."``
+    followed by ``"data":"<base64>"``). Base64 data cannot contain JSON quote
+    characters, so scanning for the next ``"`` is enough and avoids parsing
+    the whole JSON body.
+    """
+    total = 0
+    data_uri_prefix = b"data:image/"
+    base64_marker = b";base64,"
+    search = 0
+    while True:
+        idx = raw.find(data_uri_prefix, search)
+        if idx < 0:
+            break
+        marker = raw.find(base64_marker, idx + len(data_uri_prefix), idx + 128)
+        if marker < 0:
+            search = idx + len(data_uri_prefix)
+            continue
+        start = marker + len(base64_marker)
+        end = raw.find(b'"', start)
+        if end < 0:
+            end = len(raw)
+        total += end - start
+        search = end
+
+    search = 0
+    media_type_key = b'"media_type"'
+    data_key = b'"data"'
+    while True:
+        idx = raw.find(media_type_key, search)
+        if idx < 0:
+            break
+        if b"image/" not in raw[idx : idx + 256]:
+            search = idx + len(media_type_key)
+            continue
+        data_idx = raw.find(data_key, idx, idx + 1024)
+        if data_idx < 0:
+            search = idx + len(media_type_key)
+            continue
+        colon = raw.find(b":", data_idx)
+        if colon < 0:
+            search = idx + len(media_type_key)
+            continue
+        quote = colon + 1
+        while quote < len(raw) and raw[quote] in b" \t\r\n":
+            quote += 1
+        if quote >= len(raw) or raw[quote] != ord('"'):
+            search = idx + len(media_type_key)
+            continue
+        start = quote + 1
+        end = raw.find(b'"', start)
+        if end < 0:
+            end = len(raw)
+        total += end - start
+        search = end
+    return total
+
+
+def _base64_image_bytes_from_request_data(
+    request_data: Mapping[str, object] | None,
+    *,
+    min_bytes: float | None = None,
+) -> int | None:
+    """Count base64 image bytes from the pre-serialization OpenAI-style request dict.
+
+    Walks only ``messages[].content`` blocks and uses ``len(str)`` on the
+    already-decoded image strings, avoiding a multi-megabyte scan of the JSON
+    bytes. If ``min_bytes`` is provided, returns early once the accumulated
+    image bytes cross that threshold (the ratio only needs to pass/fail it).
+    Returns ``None`` when the structure is not a chat request with a
+    ``messages`` sequence so callers can fall back to scanning the raw body.
+    """
+    if not isinstance(request_data, Mapping):
+        return None
+    messages = request_data.get("messages")
+    if not isinstance(messages, (list, tuple)):
+        return None
+    total = 0
+    stack: list[object] = []
+    for message in messages:
+        if type(message) is not dict:
+            continue
+        content = message.get("content")
+        content_type = type(content)
+        if content_type is list or content_type is tuple:
+            stack.extend(content)
+        elif content_type is dict:
+            stack.append(content)
+    while stack:
+        block = stack.pop()
+        if type(block) is not dict:
+            continue
+        block_type = block.get("type")
+        if block_type == "image_url" or block_type == "input_image":
+            image_url = block.get("image_url")
+            url: object = None
+            if type(image_url) is dict:
+                url = image_url.get("url")
+            elif type(image_url) is str:
+                url = image_url
+            if type(url) is str and url.startswith("data:image/"):
+                marker = url.find(";base64,", len("data:image/"), 128)
+                if marker >= 0:
+                    total += len(url) - marker - len(";base64,")
+                    if min_bytes is not None and total >= min_bytes:
+                        return total
+        elif block_type == "image":
+            source = block.get("source")
+            if type(source) is dict and source.get("type") == "base64":
+                media_type = source.get("media_type")
+                data_value = source.get("data")
+                if (
+                    type(media_type) is str
+                    and media_type.startswith("image/")
+                    and type(data_value) is str
+                ):
+                    total += len(data_value)
+                    if min_bytes is not None and total >= min_bytes:
+                        return total
+        nested_content = block.get("content")
+        nested_type = type(nested_content)
+        if nested_type is list or nested_type is tuple:
+            stack.extend(nested_content)
+    return total
+
+
+def _estimate_image_heavy_raw(raw: bytes, min_ratio: float) -> bool:
+    """Estimate whether base64 runs cover >= ``min_ratio`` of a large raw body.
+
+    Samples evenly spaced windows across the body and counts windows that are
+    almost entirely base64 alphabet bytes. This is O(1) in body size (32 x 256
+    bytes of work), avoiding the memory-bandwidth-bound full scan; used only
+    when the parsed request data is unavailable and the body is large.
+    """
+    window_bytes = _RTK_PAYLOAD_COMPRESSION_RAW_SAMPLE_WINDOW_BYTES
+    window_count = _RTK_PAYLOAD_COMPRESSION_RAW_SAMPLE_WINDOWS
+    step = (len(raw) - window_bytes) // (window_count - 1)
+    pure_windows = 0
+    for index in range(window_count):
+        start = index * step
+        sampled = raw[start : start + window_bytes]
+        non_base64 = sampled.translate(_BYTES_IDENTITY_TABLE, _BASE64_ALPHABET_BYTES)
+        if len(non_base64) <= _RTK_PAYLOAD_COMPRESSION_RAW_SAMPLE_MAX_NON_BASE64_CHARS:
+            pure_windows += 1
+    return pure_windows >= window_count * min_ratio
+
+
+def _effective_zstd_level(
+    raw: bytes,
+    level: int,
+    image_bytes: int | None = None,
+) -> int:
+    """Use a fast zstd level when base64 images dominate the request body."""
+    if level <= _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL:
+        return level
+    min_ratio = _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_MIN_RATIO
+    threshold = len(raw) * min_ratio
+    if image_bytes is not None:
+        return _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL if image_bytes >= threshold else level
+    if len(raw) <= _RTK_PAYLOAD_COMPRESSION_RAW_EXACT_SCAN_MAX_BYTES:
+        return _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL if _base64_image_bytes(raw) >= threshold else level
+    return _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL if _estimate_image_heavy_raw(raw, min_ratio) else level
+
+
 def _compress_zstd_payload(
     codec: _ZstdCodec,
     raw: bytes,
@@ -703,6 +883,7 @@ def compress_request_body_result(
     *,
     force_plain: bool = False,
     model_label: str = "unknown",
+    request_data: Mapping[str, object] | None = None,
 ) -> RtkPayloadCompressionResult:
     setting = _parse_setting(rtk_payload_compression)
     if setting is None or content is None:
@@ -748,10 +929,21 @@ def compress_request_body_result(
     if mode == "zstd":
         try:
             codec = _load_zstd_codec()
+            effective_level = level
+            if level > _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL:
+                image_bytes = (
+                    _base64_image_bytes_from_request_data(
+                        request_data,
+                        min_bytes=len(raw) * _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_MIN_RATIO,
+                    )
+                    if request_data is not None
+                    else None
+                )
+                effective_level = _effective_zstd_level(raw, level, image_bytes)
             compressed, dict_sha = _compress_zstd_payload(
                 codec,
                 raw,
-                level,
+                effective_level,
                 None if force_plain else effective_dict_setting,
                 model_label,
             )
@@ -787,6 +979,7 @@ def compress_request_body(
     rtk_payload_compression_dict: object = None,
     force_plain: bool = False,
     model_label: str = "unknown",
+    request_data: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object] | None, str | bytes | None]:
     result = compress_request_body_result(
         rtk_payload_compression,
@@ -795,6 +988,7 @@ def compress_request_body(
         content,
         force_plain=force_plain,
         model_label=model_label,
+        request_data=request_data,
     )
     return result.headers, result.content
 
@@ -848,6 +1042,7 @@ def compress_request_body_result_for_litellm_params(
     *,
     force_plain: bool = False,
     model_label: str | None = None,
+    request_data: Mapping[str, object] | None = None,
 ) -> RtkPayloadCompressionResult:
     setting = _setting_from_litellm_params(litellm_params)
     dict_setting = (
@@ -863,6 +1058,7 @@ def compress_request_body_result_for_litellm_params(
         content,
         force_plain=force_plain,
         model_label=label,
+        request_data=request_data,
     )
 
 
@@ -873,6 +1069,7 @@ def compress_request_body_for_litellm_params(
     *,
     force_plain: bool = False,
     model_label: str | None = None,
+    request_data: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object] | None, str | bytes | None]:
     result = compress_request_body_result_for_litellm_params(
         litellm_params,
@@ -880,6 +1077,7 @@ def compress_request_body_for_litellm_params(
         content,
         force_plain=force_plain,
         model_label=model_label,
+        request_data=request_data,
     )
     return result.headers, result.content
 
@@ -1035,6 +1233,7 @@ async def _compress_request_body_result_for_litellm_params_async(
     *,
     force_plain: bool = False,
     model_label: str | None = None,
+    request_data: Mapping[str, object] | None = None,
 ) -> RtkPayloadCompressionResult:
     if _setting_from_litellm_params(litellm_params) is None or not _should_offload_compression(
         content,
@@ -1046,6 +1245,7 @@ async def _compress_request_body_result_for_litellm_params_async(
             content,
             force_plain=force_plain,
             model_label=model_label,
+            request_data=request_data,
         )
     executor = _get_compression_executor()
     loop = asyncio.get_running_loop()
@@ -1058,6 +1258,7 @@ async def _compress_request_body_result_for_litellm_params_async(
             content,
             force_plain=force_plain,
             model_label=model_label,
+            request_data=request_data,
         ),
     )
 
@@ -1070,6 +1271,7 @@ async def _retry_plain_zstd_async(
     raw_body: str | bytes,
     litellm_params: Mapping[str, object] | None,
     model_label: str,
+    request_data: Mapping[str, object] | None = None,
     timeout: float | httpx.Timeout,
     stream: bool,
     logging_obj: object,
@@ -1083,6 +1285,7 @@ async def _retry_plain_zstd_async(
             raw_body,
             force_plain=True,
             model_label=model_label,
+            request_data=request_data,
         )
         response = await client.post(
             url=api_base,
@@ -1118,6 +1321,7 @@ def _retry_plain_zstd_sync(
     raw_body: str | bytes,
     litellm_params: Mapping[str, object] | None,
     model_label: str,
+    request_data: Mapping[str, object] | None = None,
     timeout: float | httpx.Timeout,
     stream: bool,
     logging_obj: object,
@@ -1131,6 +1335,7 @@ def _retry_plain_zstd_sync(
             raw_body,
             force_plain=True,
             model_label=model_label,
+            request_data=request_data,
         )
         response = client.post(
             url=api_base,
@@ -1168,6 +1373,7 @@ async def post_request_with_rtk_compression_async(
     timeout: float | httpx.Timeout,
     stream: bool,
     logging_obj: object,
+    request_data: Mapping[str, object] | None = None,
 ) -> httpx.Response:
     """Compress a request and resend once as plain zstd on an unknown dictionary 428."""
     model_label = model_label_from_litellm_params(litellm_params)
@@ -1177,6 +1383,7 @@ async def post_request_with_rtk_compression_async(
         headers,
         raw_body,
         model_label=model_label,
+        request_data=request_data,
     )
     client = cast(_AsyncPostClient, async_httpx_client)
     try:
@@ -1204,6 +1411,7 @@ async def post_request_with_rtk_compression_async(
             raw_body=raw_body,
             litellm_params=litellm_params,
             model_label=model_label,
+            request_data=request_data,
             timeout=timeout,
             stream=stream,
             logging_obj=logging_obj,
@@ -1224,6 +1432,7 @@ async def post_request_with_rtk_compression_async(
             raw_body=raw_body,
             litellm_params=litellm_params,
             model_label=model_label,
+            request_data=request_data,
             timeout=timeout,
             stream=stream,
             logging_obj=logging_obj,
@@ -1243,6 +1452,7 @@ def post_request_with_rtk_compression_sync(
     timeout: float | httpx.Timeout,
     stream: bool,
     logging_obj: object,
+    request_data: Mapping[str, object] | None = None,
 ) -> httpx.Response:
     """Sync counterpart of ``post_request_with_rtk_compression_async``."""
     model_label = model_label_from_litellm_params(litellm_params)
@@ -1252,6 +1462,7 @@ def post_request_with_rtk_compression_sync(
         headers,
         raw_body,
         model_label=model_label,
+        request_data=request_data,
     )
     client = cast(_SyncPostClient, sync_httpx_client)
     try:
@@ -1279,6 +1490,7 @@ def post_request_with_rtk_compression_sync(
             raw_body=raw_body,
             litellm_params=litellm_params,
             model_label=model_label,
+            request_data=request_data,
             timeout=timeout,
             stream=stream,
             logging_obj=logging_obj,
@@ -1299,6 +1511,7 @@ def post_request_with_rtk_compression_sync(
             raw_body=raw_body,
             litellm_params=litellm_params,
             model_label=model_label,
+            request_data=request_data,
             timeout=timeout,
             stream=stream,
             logging_obj=logging_obj,
