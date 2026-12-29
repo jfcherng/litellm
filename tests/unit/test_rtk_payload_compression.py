@@ -46,6 +46,7 @@ def _reset_rtk_compression_state():
         rpc._zstd_dict_cache.clear()
         rpc._zstd_digested_cache.clear()
         rpc._zstd_dict_failures.clear()
+        rpc._reset_shadow_stats()
 
     clear()
     yield
@@ -738,6 +739,108 @@ def test_large_raw_fallback_estimator_keeps_level_for_text_or_small_image(monkey
         assert out_headers is not None and isinstance(out_body, bytes)
 
     assert levels == [5, 5]
+
+
+def _shadow_stats() -> dict[str, int]:
+    from litellm import rtk_payload_compression as rpc
+
+    state = rpc._shadow_state
+    with state.lock:
+        return {
+            "requests": state.requests,
+            "total_bytes": state.total_bytes,
+            "hit_bytes": state.hit_bytes,
+            "miss_bytes": state.miss_bytes,
+            "chunk_hits": state.chunk_hits,
+            "chunk_misses": state.chunk_misses,
+            "evictions": state.evictions,
+            "seen_bytes": state.seen_bytes,
+        }
+
+
+def test_shadow_chunk_stats_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED", raising=False)
+    body = b'{"a":"' + b"a" * 4096 + b'"}'
+    compress_request_body("zstd:5", {"content-type": "application/json"}, body)
+    assert _shadow_stats()["requests"] == 0
+
+
+def test_shadow_chunk_stats_counts_hit_and_miss_bytes(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED", "1")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES", "1024")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES", "10000")
+    monkeypatch.setattr(rpc, "RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS", 9999.0)
+    headers = {"content-type": "application/json"}
+
+    chunk_a = b"a" * 1024
+    chunk_b = b"b" * 1024
+    chunk_c = b"c" * 1024
+    body_a = chunk_a + chunk_b
+    body_b = chunk_a + chunk_c
+    small = chunk_a[:512]
+    for body in (body_a, body_a, body_b, small):
+        out_headers, out_body = compress_request_body("zstd:5", headers, body)
+        assert out_headers is not None and isinstance(out_body, bytes)
+
+    stats = _shadow_stats()
+    assert stats["requests"] == 3
+    assert stats["total_bytes"] == 2048 + 2048 + 2048
+    assert stats["miss_bytes"] == 2048 + 1024
+    assert stats["hit_bytes"] == 2048 + 1024
+    assert stats["chunk_misses"] == 3
+    assert stats["chunk_hits"] == 3
+    assert stats["evictions"] == 0
+
+
+def test_shadow_chunk_stats_lru_evicts_old_chunks(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED", "true")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES", "1024")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES", "1024")
+    monkeypatch.setattr(rpc, "RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS", 9999.0)
+    headers = {"content-type": "application/json"}
+
+    for body in (b"a" * 1024, b"b" * 1024, b"a" * 1024):
+        compress_request_body("zstd:5", headers, body)
+
+    stats = _shadow_stats()
+    assert stats["chunk_misses"] == 3
+    assert stats["chunk_hits"] == 0
+    assert stats["evictions"] == 2
+    assert stats["seen_bytes"] == 1024
+
+
+def test_shadow_chunk_stats_logs_snapshot(monkeypatch):
+    from litellm import rtk_payload_compression as rpc
+
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED", "1")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES", "1024")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES", "10000")
+    monkeypatch.setattr(rpc, "RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS", 0.0)
+    logs: list[str] = []
+
+    def capture_log(message: str, *args: object) -> None:
+        logs.append(message % args if args else message)
+
+    monkeypatch.setattr(rpc, "_log_fallback", capture_log)
+    headers = {"content-type": "application/json"}
+    body = b"a" * 1024 + b"b" * 1024
+
+    compress_request_body("zstd:5", headers, body)
+    compress_request_body("zstd:5", headers, body)
+
+    snapshot_lines = [line for line in logs if line.startswith("RTK_SHADOW_STATS ")]
+    assert len(snapshot_lines) == 1
+    snap = json.loads(snapshot_lines[0].split("RTK_SHADOW_STATS ", 1)[1])
+    assert snap["requests"] == 2
+    assert snap["total_bytes"] == 4096
+    assert snap["hit_bytes"] == 2048
+    assert snap["hit_rate_bytes"] == 0.5
+    assert snap["chunk_bytes"] == 1024
+    assert snap["cache_cap_bytes"] == 10000
 
 
 def test_image_heavy_payload_keeps_configured_gzip_level(monkeypatch):

@@ -28,6 +28,7 @@ import re
 import stat
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -63,6 +64,12 @@ _BYTES_IDENTITY_TABLE: Final = bytes(range(256))
 _BASE64_ALPHABET_BYTES: Final = (
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 )
+RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED"
+RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES"
+RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES"
+RTK_PAYLOAD_COMPRESSION_SHADOW_DEFAULT_CHUNK_BYTES: Final = 65536
+RTK_PAYLOAD_COMPRESSION_SHADOW_DEFAULT_CACHE_BYTES: Final = 64 * 1024 * 1024
+RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS: Final = 60.0
 _compression_executor: ThreadPoolExecutor | None = None
 _compression_executor_lock: Final = threading.Lock()
 
@@ -813,6 +820,153 @@ def _effective_zstd_level(
     return _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL if _estimate_image_heavy_raw(raw, min_ratio) else level
 
 
+class _ShadowChunkState:
+    __slots__ = (
+        "chunk_hits",
+        "chunk_misses",
+        "evictions",
+        "hit_bytes",
+        "last_log",
+        "lock",
+        "miss_bytes",
+        "requests",
+        "seen",
+        "seen_bytes",
+        "total_bytes",
+    )
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.seen: OrderedDict[bytes, int] = OrderedDict()
+        self.seen_bytes = 0
+        self.requests = 0
+        self.total_bytes = 0
+        self.hit_bytes = 0
+        self.miss_bytes = 0
+        self.chunk_hits = 0
+        self.chunk_misses = 0
+        self.evictions = 0
+        self.last_log = 0.0
+
+
+_shadow_state = _ShadowChunkState()
+
+
+def _reset_shadow_stats() -> None:
+    global _shadow_state
+    state = _ShadowChunkState()
+    old = _shadow_state
+    with old.lock:
+        _shadow_state = state
+
+
+def _shadow_env_enabled() -> bool:
+    raw = os.environ.get(RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED_ENV)
+    return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _shadow_env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = 0
+    if value <= 0:
+        _warn_once(
+            ("shadow-env", name, raw),
+            "Ignoring invalid %s=%r; using %s",
+            name,
+            raw,
+            default,
+        )
+        return default
+    return value
+
+
+def _shadow_chunk_hashes(raw: bytes, chunk_bytes: int) -> list[tuple[bytes, int]]:
+    view = memoryview(raw)
+    chunks: list[tuple[bytes, int]] = []
+    for start in range(0, len(raw), chunk_bytes):
+        piece = view[start : start + chunk_bytes]
+        chunks.append((hashlib.blake2b(piece, digest_size=16).digest(), len(piece)))
+    return chunks
+
+
+def _record_shadow_chunk_stats(raw: bytes, model_label: str) -> None:
+    """Record chunk content-addressed cache byte hit rate without changing wire format."""
+    if not _shadow_env_enabled():
+        return
+    chunk_bytes = _shadow_env_positive_int(
+        RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES_ENV,
+        RTK_PAYLOAD_COMPRESSION_SHADOW_DEFAULT_CHUNK_BYTES,
+    )
+    if len(raw) < chunk_bytes:
+        return
+    cache_cap = _shadow_env_positive_int(
+        RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES_ENV,
+        RTK_PAYLOAD_COMPRESSION_SHADOW_DEFAULT_CACHE_BYTES,
+    )
+    try:
+        chunks = _shadow_chunk_hashes(raw, chunk_bytes)
+    except Exception:
+        return
+    now = time.monotonic()
+    snapshot: dict[str, object] | None = None
+    state = _shadow_state
+    with state.lock:
+        if state is not _shadow_state:  # pragma: no cover - reset raced with request
+            return
+        state.requests += 1
+        state.total_bytes += len(raw)
+        for digest, size in chunks:
+            if digest in state.seen:
+                state.chunk_hits += 1
+                state.hit_bytes += size
+                state.seen.move_to_end(digest)
+            else:
+                state.chunk_misses += 1
+                state.miss_bytes += size
+                state.seen[digest] = size
+                state.seen_bytes += size
+                while state.seen_bytes > cache_cap and state.seen:
+                    _, evicted_size = state.seen.popitem(last=False)
+                    state.seen_bytes -= evicted_size
+                    state.evictions += 1
+        if state.last_log == 0.0:
+            state.last_log = now
+        elif now - state.last_log >= RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS:
+            state.last_log = now
+            total = state.total_bytes
+            snapshot = {
+                "pod": os.environ.get("HOSTNAME", ""),
+                "pid": os.getpid(),
+                "last_model": model_label,
+                "requests": state.requests,
+                "total_bytes": total,
+                "hit_bytes": state.hit_bytes,
+                "miss_bytes": state.miss_bytes,
+                "hit_rate_bytes": round(state.hit_bytes / total, 6) if total else 0.0,
+                "chunk_hits": state.chunk_hits,
+                "chunk_misses": state.chunk_misses,
+                "hit_rate_chunks": round(state.chunk_hits / (state.chunk_hits + state.chunk_misses), 6)
+                if (state.chunk_hits + state.chunk_misses)
+                else 0.0,
+                "cache_bytes": state.seen_bytes,
+                "cache_chunks": len(state.seen),
+                "cache_cap_bytes": cache_cap,
+                "chunk_bytes": chunk_bytes,
+                "evictions": state.evictions,
+                "ts": time.time(),
+            }
+    if snapshot is not None:
+        try:
+            _log_fallback("RTK_SHADOW_STATS %s", json.dumps(snapshot, sort_keys=True))
+        except Exception:
+            return
+
+
 def _compress_zstd_payload(
     codec: _ZstdCodec,
     raw: bytes,
@@ -929,6 +1083,11 @@ def compress_request_body_result(
     if mode == "zstd":
         try:
             codec = _load_zstd_codec()
+            if not force_plain:
+                try:
+                    _record_shadow_chunk_stats(raw, model_label)
+                except Exception:
+                    pass
             effective_level = level
             if level > _RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_ZSTD_LEVEL:
                 image_bytes = (

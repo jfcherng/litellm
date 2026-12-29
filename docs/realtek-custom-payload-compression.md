@@ -173,6 +173,24 @@ async handler 只在需要且值得時把壓縮工作移出 event loop：
 - 若沒有 request data（例如 `signed_json_body`、直接呼叫 helper）：body <= 64KiB 時仍用 `_base64_image_bytes()` 精確掃描（小 body 成本很低）；body > 64KiB 時改用 `_estimate_image_heavy_raw()` 抽樣估計：在 body 均勻取 32 個 256-byte window，window 內非 base64 字元 <= 2 個就算純 base64 window，以純 window 比例估計圖片佔比（O(1) 不隨 body 大小成長，實測約 15µs，比精確掃快 86–417 倍）
 - 兩條路徑都以 `_RTK_PAYLOAD_COMPRESSION_IMAGE_HEAVY_MIN_RATIO = 0.4`（單一浮點數）比較門檻。抽樣估計在 40% 邊界附近可能翻面，但只影響選 level 2 或原設定，不影響壓縮正確性
 
+### Shadow chunk byte-hit-rate 量測
+
+在正式做 gateway-side chunk 去重之前，可用 shadow mode 只計算 chunk hash 與潛在 hit rate，不改 wire protocol、不新增 header、也仍照原本方式壓縮送出。由環境變數控制（預設關閉）：
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED` | 關閉 | 設為 `1` / `true` / `yes` / `on` 啟用 |
+| `RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES` | `65536` | 固定 chunk 大小；從 raw body 起點切，最後一塊可小於此值 |
+| `RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES` | `67108864` (64 MiB) | 每個 worker process 的模擬 LRU cache 容量（以 raw chunk bytes 計） |
+
+量測方式：
+
+- 只對 `rtk_payload_compression: zstd*` 且 raw body >= chunk 大小的請求量測；`force_plain` 重試不重複計數
+- 對每個 chunk 算 blake2b-128 hash，維護 per-worker LRU hash set（只存 hash 與長度，不存 chunk 內容）；hash 已在 set 內算 hit bytes，否則算 miss bytes 並加入 LRU，超過容量時淘汰最舊項目
+- 每 60 秒（且該 worker 有請求進來時）透過 warning log 輸出 `RTK_SHADOW_STATS {json}`，包含 `pod`、`pid`、`requests`、`total_bytes`、`hit_bytes`、`miss_bytes`、`hit_rate_bytes`、`chunk_hits`、`chunk_misses`、`hit_rate_chunks`、`cache_bytes`、`cache_chunks`、`cache_cap_bytes`、`chunk_bytes`、`evictions`、`last_model`、`ts`
+- 每個 uvicorn worker 各自獨立統計，pod/worker 重啟後重新累計；要估全體請彙整各 pod 每個 pid 的最新一行 snapshot 再相加
+- 量測本身有 hash 成本：實測 blake2b-128 約 1 GB/s（1 MB body 約 1 ms、3 MB 約 3 ms），且跑在原本的壓縮路徑/async executor 內；不影響輸出內容
+
 ### 字典標頭協定
 
 litellm 與 gateway（`tiny-gateway`）共用 request header `x-rtk-zstd-dict`（HTTP header 不分大小寫）：
