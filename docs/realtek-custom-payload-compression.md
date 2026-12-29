@@ -182,6 +182,7 @@ async handler 只在需要且值得時把壓縮工作移出 event loop：
 | `RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED` | 關閉 | 設為 `1` / `true` / `yes` / `on` 啟用 |
 | `RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES` | `65536` | 固定 chunk 大小；從 raw body 起點切，最後一塊可小於此值 |
 | `RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES` | `67108864` (64 MiB) | 每個 worker process 的模擬 LRU cache 容量（以 raw chunk bytes 計） |
+| `RTK_PAYLOAD_COMPRESSION_SHADOW_DUMP_PATH` | 未設定 | 選用；設定後每個 worker 會把每次請求的 chunk hash 清單 append 到 `<path>.<pid>.jsonl`，供離線模擬共享 cache 與不同容量 |
 
 量測方式：
 
@@ -189,6 +190,7 @@ async handler 只在需要且值得時把壓縮工作移出 event loop：
 - 對每個 chunk 算 blake2b-128 hash，維護 per-worker LRU hash set（只存 hash 與長度，不存 chunk 內容）；hash 已在 set 內算 hit bytes，否則算 miss bytes 並加入 LRU，超過容量時淘汰最舊項目
 - 每 60 秒（且該 worker 有請求進來時）透過 warning log 輸出 `RTK_SHADOW_STATS {json}`，包含 `pod`、`pid`、`requests`、`total_bytes`、`hit_bytes`、`miss_bytes`、`hit_rate_bytes`、`chunk_hits`、`chunk_misses`、`hit_rate_chunks`、`cache_bytes`、`cache_chunks`、`cache_cap_bytes`、`chunk_bytes`、`evictions`、`last_model`、`ts`
 - 每個 uvicorn worker 各自獨立統計，pod/worker 重啟後重新累計；要估全體請彙整各 pod 每個 pid 的最新一行 snapshot 再相加
+- 設定 `RTK_PAYLOAD_COMPRESSION_SHADOW_DUMP_PATH` 時，每個 worker 會另開 `<path>.<pid>.jsonl`，每行一筆請求：`{"ts":..., "pod":..., "pid":..., "model":..., "raw_bytes":..., "chunks":[[<32 hex blake2b-128>, <size>], ...]}`；只記 hash 與大小，不記內容，可在蒐集後離線合併多個 worker/pod 模擬共享 LRU 與不同 cache 容量
 - 量測本身有 hash 成本：實測 blake2b-128 約 1 GB/s（1 MB body 約 1 ms、3 MB 約 3 ms），且跑在原本的壓縮路徑/async executor 內；不影響輸出內容
 
 ### 字典標頭協定

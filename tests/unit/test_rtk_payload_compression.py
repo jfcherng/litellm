@@ -813,6 +813,33 @@ def test_shadow_chunk_stats_lru_evicts_old_chunks(monkeypatch):
     assert stats["seen_bytes"] == 1024
 
 
+def test_shadow_chunk_stats_dump_path_records_chunk_hashes(monkeypatch, tmp_path):
+    from litellm import rtk_payload_compression as rpc
+
+    dump_base = tmp_path / "shadow_chunks"
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED", "1")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES", "1024")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES", "10000")
+    monkeypatch.setenv("RTK_PAYLOAD_COMPRESSION_SHADOW_DUMP_PATH", str(dump_base))
+    monkeypatch.setattr(rpc, "RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS", 9999.0)
+    headers = {"content-type": "application/json"}
+
+    body_a = b"a" * 1024 + b"b" * 700
+    body_b = b"a" * 1024 + b"c" * 1024
+    compress_request_body("zstd:5", headers, body_a)
+    compress_request_body("zstd:5", headers, body_b)
+
+    dump_files = list(tmp_path.glob("shadow_chunks.*.jsonl"))
+    assert len(dump_files) == 1
+    records = [json.loads(line) for line in dump_files[0].read_text().splitlines()]
+    assert len(records) == 2
+    assert records[0]["raw_bytes"] == len(body_a)
+    assert [size for _, size in records[0]["chunks"]] == [1024, 700]
+    assert all(len(digest) == 32 for digest, _ in records[0]["chunks"])
+    assert [size for _, size in records[1]["chunks"]] == [1024, 1024]
+    assert records[0]["chunks"][0][0] == records[1]["chunks"][0][0]
+
+
 def test_shadow_chunk_stats_logs_snapshot(monkeypatch):
     from litellm import rtk_payload_compression as rpc
 

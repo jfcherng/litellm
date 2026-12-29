@@ -67,6 +67,7 @@ _BASE64_ALPHABET_BYTES: Final = (
 RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_ENABLED"
 RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_CHUNK_BYTES"
 RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_CACHE_BYTES"
+RTK_PAYLOAD_COMPRESSION_SHADOW_DUMP_PATH_ENV: Final = "RTK_PAYLOAD_COMPRESSION_SHADOW_DUMP_PATH"
 RTK_PAYLOAD_COMPRESSION_SHADOW_DEFAULT_CHUNK_BYTES: Final = 65536
 RTK_PAYLOAD_COMPRESSION_SHADOW_DEFAULT_CACHE_BYTES: Final = 64 * 1024 * 1024
 RTK_PAYLOAD_COMPRESSION_SHADOW_LOG_INTERVAL_SECONDS: Final = 60.0
@@ -912,6 +913,31 @@ def _record_shadow_chunk_stats(raw: bytes, model_label: str) -> None:
         chunks = _shadow_chunk_hashes(raw, chunk_bytes)
     except Exception:
         return
+    dump_path = os.environ.get(RTK_PAYLOAD_COMPRESSION_SHADOW_DUMP_PATH_ENV)
+    if dump_path:
+        try:
+            record = json.dumps(
+                {
+                    "ts": time.time(),
+                    "pod": os.environ.get("HOSTNAME", ""),
+                    "pid": os.getpid(),
+                    "model": model_label,
+                    "raw_bytes": len(raw),
+                    "chunks": [[digest.hex(), size] for digest, size in chunks],
+                },
+                separators=(",", ":"),
+            )
+            fd = os.open(
+                f"{dump_path}.{os.getpid()}.jsonl",
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o644,
+            )
+            try:
+                os.write(fd, (record + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
     now = time.monotonic()
     snapshot: dict[str, object] | None = None
     state = _shadow_state
