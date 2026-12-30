@@ -114,6 +114,7 @@ class ClassifierCallKwargs(ProxySubCallLoggingKwargs):
     model: ReadOnly[str]
     max_tokens: ReadOnly[int]
     num_retries: ReadOnly[int]
+    response_format: ReadOnly[Mapping[str, object]]
     litellm_metadata: ReadOnly[Mapping[str, object]]
     user: ReadOnly[NotRequired[str]]
     allowed_model_region: ReadOnly[NotRequired[str]]
@@ -216,7 +217,7 @@ class SafeguardsEvaluator:
     ) -> Mapping[str, SafeguardToolUseVerdict] | ClassifierNotServed:
         try:
             response: Final = await asyncio.wait_for(
-                self.acompletion(messages=self._classifier_messages(tool_uses), **self._call_kwargs()),
+                self.acompletion(messages=self._classifier_messages(tool_uses), **self._call_kwargs(tool_uses)),
                 timeout=self.timeout_seconds,
             )
         except (litellm.Timeout, asyncio.TimeoutError):
@@ -258,13 +259,14 @@ class SafeguardsEvaluator:
             {"role": "user", "content": user_content},
         )
 
-    def _call_kwargs(self) -> ClassifierCallKwargs:
+    def _call_kwargs(self, tool_uses: Sequence[ToolUseUnderReview]) -> ClassifierCallKwargs:
         end_user_id: Final = self.litellm_metadata.get("user_api_key_end_user_id")
         base: Final[ClassifierCallKwargs] = {
             **self.logging_kwargs,
             "model": self.classifier_model,
             "max_tokens": CLASSIFIER_MAX_TOKENS,
             "num_retries": 0,
+            "response_format": _classifier_response_format(tool_uses),
             "litellm_metadata": self.litellm_metadata,
         }
         with_user: Final[ClassifierCallKwargs] = (
@@ -549,15 +551,60 @@ def _response_text(response: object) -> str:
     return _content_text(getattr(message, "content", None))
 
 
+_CLASSIFIER_VERDICT_SCHEMA: Final[Mapping[str, object]] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["flagged", "explanation"],
+    "properties": {
+        "flagged": {"type": "boolean"},
+        "explanation": {"type": "string"},
+    },
+}
+
+
+def _classifier_response_format(tool_uses: Sequence[ToolUseUnderReview]) -> Mapping[str, object]:
+    """Constrain the reply to the verdict JSON the parser expects.
+
+    Asking only for JSON in the prompt still lets a model stop one closing brace
+    short when the verdict map has several entries (Qwen4 does this often);
+    a strict schema makes the provider's decoder emit complete JSON instead.
+    """
+    tool_ids: Final = [tool_use.id for tool_use in tool_uses]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "safeguard_verdicts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["verdicts"],
+                "properties": {
+                    "verdicts": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": tool_ids,
+                        "properties": {tool_id: _CLASSIFIER_VERDICT_SCHEMA for tool_id in tool_ids},
+                    }
+                },
+            },
+        },
+    }
+
+
 def _parse_classifier_output(text: str) -> _ClassifierOutput | None:
     start: Final = text.find("{")
     end: Final = text.rfind("}")
     if start < 0 or end <= start:
         return None
-    try:
-        return _ClassifierOutput.model_validate_json(text[start : end + 1])
-    except ValidationError:
-        return None
+    candidate: Final = text[start : end + 1]
+    # Providers that ignore response_format can stop one or two closing braces short.
+    for suffix in ("", "}", "}}", "}}}"):
+        try:
+            return _ClassifierOutput.model_validate_json(candidate + suffix)
+        except ValidationError:
+            continue
+    return None
 
 
 def _verdict_for(raw_verdict: object) -> SafeguardToolUseVerdict:

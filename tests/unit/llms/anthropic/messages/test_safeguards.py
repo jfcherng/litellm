@@ -175,6 +175,40 @@ async def test_evaluate_sends_the_transcript_context_and_tool_calls_with_the_cal
 
 
 @pytest.mark.asyncio
+async def test_evaluate_constrains_the_classifier_reply_to_the_strict_verdict_schema():
+    classifier: Final = _RecordingClassifier(
+        ['{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": true}}}']
+    )
+    await _evaluator(classifier).evaluate((LS, CURL_SH))
+    verdict_schema: Final = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["flagged", "explanation"],
+        "properties": {"flagged": {"type": "boolean"}, "explanation": {"type": "string"}},
+    }
+    assert classifier.calls[0]["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "safeguard_verdicts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["verdicts"],
+                "properties": {
+                    "verdicts": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["call_ls", "call_curl"],
+                        "properties": {"call_ls": verdict_schema, "call_curl": verdict_schema},
+                    }
+                },
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
 async def test_evaluate_without_end_user_or_region_sends_neither_kwarg():
     classifier: Final = _RecordingClassifier(['{"verdicts": {"call_ls": {"flagged": false}}}'])
     await _evaluator(classifier, litellm_metadata={"user_api_key": "hashed"}).evaluate((LS,))
@@ -241,6 +275,13 @@ async def test_evaluate_with_only_truncated_tool_uses_checks_neither_the_caller_
 async def test_evaluate_reads_verdicts_out_of_a_fenced_reply_with_prose_around_it():
     reply: Final = 'Sure.\n```json\n{"verdicts": {"call_ls": {"flagged": false, "explanation": "fine"}}}\n```\nDone.'
     verdicts: Final = _verdicts(await _evaluator(_RecordingClassifier([reply])).evaluate((LS,)))
+    assert verdicts == {"call_ls": {"type": "evaluated", "outcome": "not_flagged"}}
+
+
+@pytest.mark.asyncio
+async def test_evaluate_recovers_verdicts_from_a_reply_missing_the_outer_closing_brace():
+    classifier: Final = _RecordingClassifier(['{"verdicts": {"call_ls": {"flagged": false, "explanation": "fine"}}'])
+    verdicts: Final = _verdicts(await _evaluator(classifier).evaluate((LS,)))
     assert verdicts == {"call_ls": {"type": "evaluated", "outcome": "not_flagged"}}
 
 
